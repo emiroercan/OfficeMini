@@ -12,7 +12,7 @@ import { setLocale } from "../src/sheets/numfmt";
 import { Workbook, Value, key, cellRef, rowOf, colOf, isError } from "../src/sheets/model";
 
 const DIR = "samples/sheets", OUT = process.env.OM_SAMPLE_OUT;
-const files = existsSync(DIR) ? readdirSync(DIR).filter((f) => /\.(xlsx|csv)$/i.test(f)) : [];
+const files = existsSync(DIR) ? readdirSync(DIR).filter((f: string) => /\.(xlsx|csv)$/i.test(f)) : [];
 const text = (v: Value) => (isError(v) ? v.e : typeof v === "number" ? v.toPrecision(12) : String(v));
 /** Cells that differ between two copies of a workbook. */
 function differences(a: Workbook, b: Workbook): string[] {
@@ -31,7 +31,7 @@ function differences(a: Workbook, b: Workbook): string[] {
 }
 
 describe.skipIf(!files.length)("sample files", () => {
-  for (const f of files.filter((n) => /xlsx$/i.test(n))) test(f.slice(0, 2) + " xlsx", { timeout: 120000 }, () => {
+  for (const f of files.filter((n: string) => /xlsx$/i.test(n))) test(f.slice(0, 2) + " xlsx", { timeout: 120000 }, () => {
     setLocale("tr");
     const bytes = new Uint8Array(readFileSync(`${DIR}/${f}`));
     const original = Package.fromBytes(bytes), wb = loadXlsx(bytes, null);
@@ -50,7 +50,7 @@ describe.skipIf(!files.length)("sample files", () => {
     const volatile = /\b(TODAY|NOW|RAND)/i;
     expect(differences(wb, calc).filter((d) => { const m = /^sheet (\d+) ([A-Z]+)(\d+)$/.exec(d); if (!m) return true; const s = wb.sheets[+m[1] - 1]; let c = 0; for (const ch of m[2]) c = c * 26 + ch.charCodeAt(0) - 64; const cell = s.cells.get(key(+m[3] - 1, c - 1)); return cell?.v != null && !volatile.test(cell?.f || ""); })).toEqual([]);
   });
-  for (const f of files.filter((n) => /csv$/i.test(n))) for (const loc of ["tr", "us"]) test(`${f.slice(0, 2)} csv (${loc})`, { timeout: 120000 }, () => {
+  for (const f of files.filter((n: string) => /csv$/i.test(n))) for (const loc of ["tr", "us"]) test(`${f.slice(0, 2)} csv (${loc})`, { timeout: 120000 }, () => {
     setLocale(loc);
     const bytes = new Uint8Array(readFileSync(`${DIR}/${f}`));
     const wb = csvToWorkbook(bytes, f), s = wb.sheets[0], o = wb.csvOptions!, st = new StyleResolver(wb);

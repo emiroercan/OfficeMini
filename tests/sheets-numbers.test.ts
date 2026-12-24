@@ -104,7 +104,7 @@ describe("displayed numbers", () => {
 describe("text that looks like a number", () => {
   test("editing a phone number stored as text keeps it text", () => {
     const { wb, s } = book([["05550102030"]]);
-    expect(inputCell(wb, s, 0, 0, "05333741938")!.v).toBe("05333741938");
+    expect(inputCell(wb, s, 0, 0, "05550102030")!.v).toBe("05550102030");
     expect(inputCell(wb, s, 5, 0, "42")!.v).toBe(42);
   });
   test("typing a leading zero in a CSV keeps it, as opening the file does", () => {

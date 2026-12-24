@@ -275,7 +275,7 @@ describe("ranges where a function takes one value", () => {
   });
   test("formulas Excel would read differently are saved as array formulas", () => {
     const { wb, s, engine } = book();
-    wb.definedNames.push({ name: "Prices", ref: "Sheet1!$A$1:$A$9" });
+    wb.definedNames.push({ name: "Prices", ref: "Sheet1!$A$1:$A$9", localSheetId: null, hidden: false, raw: "" });
     const is = (f: string) => engine.needsArray(f, s);
     for (const f of ["SUM(LEN(A1:A9))", "SUM(IF(A1:A9>0,B1:B9))", "MATCH(1,(A1:A9=1)*(B1:B9=2),0)", "SUM(Prices*2)", "SUMPRODUCT(IF(A1:A9>0,1,0))"]) expect(is(f), f).toBe(true);
     for (const f of ["SUM(A1:A9)", "SUMPRODUCT(--(LEN(A1:A9)>2),B1:B9)", "SUMIF(A:A,B1,C:C)", "VLOOKUP(A:A,C:D,2,FALSE)", "A1:A9*2", "SUM(Prices)", "IF(A1>0,SUM(B1:B9),0)", 'SUM(COUNTIF(A1:A9,{"a","b"}))', "INDEX(A1:C9,MATCH(1,B1:B9,0),2)"]) expect(is(f), f).toBe(false);

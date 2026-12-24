@@ -26,7 +26,8 @@ import { pivotDialog, computePivot, pivotDefs, PivotDef } from "./pivot";
 import { setDarkMode } from "../docx/props";
 import { el, showMenu, MenuItem, tooltip, closeAllPopups, icon, showPopup } from "../ui/widgets";
 import { showDialog, promptDialog, closeDialog, dialogOpen } from "../ui/dialog-core";
-import { checkForUpdates } from "../updater";
+import { checkForUpdates, onBeforeUpdate } from "../updater";
+import { recoveryIdFor, claimRecovery, recoveriesInUse, copyBeforeClose } from "../recovery";
 import { installNativeMenu, refreshNativeMenu, MenuSpec } from "../native-menu";
 import * as F from "../files";
 
@@ -316,7 +317,7 @@ async function confirmDiscard(): Promise<boolean> {
     let decided = false;
     showDialog("Save changes?", el("div", null, el("p", null, `Save changes to "${docName()}"?`), el("p", { style: { color: "var(--ui-muted)" } }, "Your changes will be lost if you don't save them.")), [
       { label: "Cancel", action: () => { decided = true; resolve(false); } },
-      { label: "Don't Save", action: () => { decided = true; clearRecovery(); resolve(true); } },
+      { label: "Don't Save", action: () => { decided = true; clearRecovery().catch(() => {}).then(() => resolve(true)); } },
       { label: "Save", primary: true, action: () => { decided = true; save().then(resolve); } },
     ], { onClose: () => { if (!decided) resolve(false); } });
   });
@@ -324,13 +325,13 @@ async function confirmDiscard(): Promise<boolean> {
 
 /**
  * Alt+F4 just closes - reliably, with no prompt and no countdown. A recovery copy is written on
- * the way out (best-effort; the periodic autosave is the real safety net), so the work can be
+ * the way out, which takes a moment but never more than a second and a half, so the work can be
  * recovered. The window's X, the menu and Ctrl+W still ask, since those are deliberate closes.
  */
 async function requestClose(): Promise<boolean> {
   if (!app.dirty) return true;
   if (!F.isTauri || app.settings.autosave === false || !F.closeWasAltF4()) return confirmDiscard();
-  writeRecoveryCopy().catch((e) => console.warn("close copy failed", e));
+  await copyBeforeClose(writeRecoveryCopy);
   return true;
 }
 
@@ -347,25 +348,28 @@ function addRecent(path: string) {
 // ---------------------------------------------------------------------------
 // Recovery (autosave copies) and welcome screen
 
-interface RecoveryEntry { id: string; path: string | null; name: string; file: string; savedAt: number; kind: string; csv?: CsvOptions; }
-
-function recoveryIdFor(path: string | null): string {
-  if (!path) return "untitled-" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
-  let h = 0;
-  for (let i = 0; i < path.length; i++) h = (h * 31 + path.charCodeAt(i)) >>> 0;
-  return "doc-" + h.toString(16) + "-" + F.basename(path).replace(/[^\w.-]+/g, "_").slice(0, 40);
-}
+interface RecoveryEntry { id: string; path: string | null; name: string; file: string; savedAt: number; kind: string; csv?: CsvOptions;
+  /** The original was changed after this copy was made. */
+  behind?: boolean; }
 
 /** Write a recovery copy of the current workbook; rejects when it cannot be written. */
 async function writeRecoveryCopy(): Promise<void> {
   const dir = await F.recoveryDir();
   if (!dir) throw new Error("no recovery directory");
-  if (!app.recoveryId) app.recoveryId = recoveryIdFor(app.path);
+  const id = app.recoveryId ||= recoveryIdFor(app.path);
   const kind = app.kind === "csv" ? "csv" : "xlsx";
+  const meta = JSON.stringify({ path: app.path, name: docName(), savedAt: Date.now(), kind, csv: kind === "csv" ? wb().csvOptions : undefined });
   const bytes = kind === "csv" ? new TextEncoder().encode(csvText()) : (wb().pkg.materialize(), writeXlsx(wb()));
-  await F.writeFile(F.joinPath(dir, app.recoveryId + "." + kind), bytes);
-  await F.writeFile(F.joinPath(dir, app.recoveryId + ".json"), new TextEncoder().encode(JSON.stringify({ path: app.path, name: docName(), savedAt: Date.now(), kind, csv: kind === "csv" ? wb().csvOptions : undefined })));
+  // One after the other, and not once the workbook has been saved in the meantime.
+  const write = recoveryWrite.then(async () => {
+    if (app.recoveryId !== id) return;
+    await F.writeFile(F.joinPath(dir, id + "." + kind), bytes);
+    await F.writeFile(F.joinPath(dir, id + ".json"), new TextEncoder().encode(meta));
+  });
+  recoveryWrite = write.catch(() => {});
+  return write;
 }
+let recoveryWrite: Promise<void> = Promise.resolve();
 
 async function autosaveTick() {
   if ((!F.isTauri && !F.isWeb) || !app.dirty || app.settings.autosave === false || !app.wb) return;
@@ -374,19 +378,21 @@ async function autosaveTick() {
 }
 
 async function clearRecovery() {
-  if ((!F.isTauri && !F.isWeb) || !app.recoveryId) return;
-  const dir = await F.recoveryDir();
-  if (!dir) return;
-  for (const ext of ["xlsx", "csv", "json"]) await F.deleteFile(F.joinPath(dir, app.recoveryId + "." + ext));
+  const id = app.recoveryId;
+  if ((!F.isTauri && !F.isWeb) || !id) return;
   app.recoveryId = null;
+  await recoveryWrite;   // a copy being written now would otherwise stay behind
+  await discardRecovery(id);
 }
 
-async function discardRecovery(r: RecoveryEntry) {
+async function discardRecovery(id: string) {
   const dir = await F.recoveryDir();
   if (!dir) return;
-  for (const ext of [r.kind, "json"]) await F.deleteFile(F.joinPath(dir, r.id + "." + ext));
+  // The description goes first: without it the rest is not offered any more.
+  for (const ext of ["json", "xlsx", "csv"]) await F.deleteFile(F.joinPath(dir, id + "." + ext));
 }
 
+/** Copies left by a window that is gone. */
 async function findRecoveries(): Promise<RecoveryEntry[]> {
   if (!F.isTauri && !F.isWeb) return [];
   const dir = await F.recoveryDir();
@@ -401,14 +407,14 @@ async function findRecoveries(): Promise<RecoveryEntry[]> {
       const id = f.name.slice(0, -5);
       const data = files.find((x) => x.name === id + "." + meta.kind);
       if (!data) { await F.deleteFile(f.path); continue; }
-      if (meta.path) {
-        const mt = await F.fileMtime(meta.path);
-        if (mt !== null && mt * 1000 >= meta.savedAt - 1500) { await discardRecovery({ id, path: meta.path, name: "", file: data.path, savedAt: 0, kind: meta.kind }); continue; }
-      }
-      out.push({ id, path: meta.path || null, name: meta.name || data.name, file: data.path, savedAt: meta.savedAt || f.mtime * 1000, kind: meta.kind, csv: meta.csv });
+      // Saving removes the copy. If the original is newer all the same, something else wrote it: the copy may hold the only version of the work.
+      const mt = meta.path ? await F.fileMtime(meta.path) : null;
+      out.push({ id, path: meta.path || null, name: meta.name || data.name, file: data.path, savedAt: meta.savedAt || f.mtime * 1000, kind: meta.kind, csv: meta.csv, behind: mt !== null && mt * 1000 >= meta.savedAt - 1500 });
     } catch { /* ignore */ }
   }
-  return out.sort((a, b) => b.savedAt - a.savedAt);
+  if (!out.length) return out;
+  const used = await recoveriesInUse();
+  return out.filter((r) => !used.has(r.id)).sort((a, b) => b.savedAt - a.savedAt);
 }
 
 async function openRecovered(r: RecoveryEntry) {
@@ -428,11 +434,11 @@ async function openRecovered(r: RecoveryEntry) {
 async function offerRecoveryFor(path: string) {
   const entries = await findRecoveries();
   const r = entries.find((e) => e.path === path);
-  if (!r) return;
+  if (!r || app.path !== path) return;
   showDialog("Recovered version found", el("div", null,
-    el("p", null, `An autosaved copy of "${F.basename(path)}" from ${new Date(r.savedAt).toLocaleString()} is newer than the file on disk.`),
+    el("p", null, `An autosaved copy of "${F.basename(path)}" from ${new Date(r.savedAt).toLocaleString()} ${r.behind ? "was never saved. The file on disk has been changed since then." : "is newer than the file on disk."}`),
     el("p", { style: { color: "var(--ui-muted)" } }, "Open the recovered copy, or discard it and keep the file as it is.")), [
-    { label: "Discard copy", action: () => { discardRecovery(r); } },
+    { label: "Discard copy", action: () => { discardRecovery(r.id); } },
     { label: "Open recovered copy", primary: true, action: () => { openRecovered(r); } },
   ]);
 }
@@ -466,8 +472,8 @@ async function buildWelcome(recovered: RecoveryEntry[]) {
       const item = el("div", { class: "recent-item", title: r.path || "Unsaved spreadsheet" });
       const ic = iconFor(r.path || r.name);
       const x = el("span", { class: "ri-x", title: "Discard recovered copy" }, "✕");
-      x.addEventListener("click", async (e) => { e.stopPropagation(); await discardRecovery(r); item.remove(); if (!box.querySelector(".recent-item")) box.remove(); });
-      item.append(el("span", { class: "ri-icon " + ic.cls }, ic.letter), el("span", { class: "ri-name" }, r.name), el("span", { class: "ri-path", style: { direction: "ltr" } }, "autosaved " + new Date(r.savedAt).toLocaleString()), x);
+      x.addEventListener("click", async (e) => { e.stopPropagation(); await discardRecovery(r.id); item.remove(); if (!box.querySelector(".recent-item")) box.remove(); });
+      item.append(el("span", { class: "ri-icon " + ic.cls }, ic.letter), el("span", { class: "ri-name" }, r.name), el("span", { class: "ri-path", style: { direction: "ltr" } }, "autosaved " + new Date(r.savedAt).toLocaleString() + (r.behind ? " (the file is newer)" : "")), x);
       item.addEventListener("click", () => openRecovered(r));
       box.append(item);
     }
@@ -1603,14 +1609,8 @@ function writePivot(def: PivotDef, target?: Sheet) {
 
 async function openLink(hl: Hyperlink) {
   if (hl.target) {
-    try {
-      if (/^(?!file:)[a-z][a-z\d+.-]+:/i.test(hl.target)) { await F.openExternal(hl.target); return; }
-      // a link to another file, usually beside this one: documents open here, anything else (programs) does not
-      const file = decodeURIComponent(hl.target.replace(/^file:\/*(?=[a-z]:)/i, "").replace(/^file:\/\//i, "").replace(/#.*$/, ""));
-      const full = /^([a-z]:|[\\/])/i.test(file) ? file : app.path ? F.joinPath(F.dirname(app.path), file) : "";
-      if (F.isTauri && full && [...SHEET_EXT, "txt", "docx", "md", "markdown"].includes(F.extname(full)) && (await F.fileExists(full))) { F.openInNewWindow(full); return; }
-      flash("Cannot open " + hl.target);
-    } catch (e) { flash(String((e as Error)?.message || e)); }
+    const problem = await F.followLink(hl.target, app.path);
+    if (problem) flash(problem);
     return;
   }
   if (hl.location) {
@@ -2845,6 +2845,8 @@ async function boot() {
   requestAnimationFrame(() => revealWindow());
   setTimeout(revealWindow, 400);
   setInterval(() => { autosaveTick(); }, 60000);
+  claimRecovery(() => app.recoveryId);
+  onBeforeUpdate(async () => { if (app.editor?.active) app.editor.finish(null, true); if (app.dirty) await writeRecoveryCopy(); });
   if (app.settings.autoUpdate !== false) setTimeout(() => { checkForUpdates(false); }, 8000);
   F.onCloseRequested(requestClose);
   if (__WEB_BUILD__) F.warnOnClose(() => app.dirty);
