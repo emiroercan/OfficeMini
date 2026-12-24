@@ -227,3 +227,69 @@ describe("formulas in the file", () => {
   });
 });
 void fill; void put;
+
+describe("ranges where a function takes one value", () => {
+  const g = [[45000, "ab", -1], [45400, "", 2], [45500, "abc", -3], [null, "x", 4]];
+  test("inside totals the function is worked out for every cell", () => {
+    expect(calc("=SUMPRODUCT(--(YEAR(A1:A3)=2024))", g)).toBe(2);
+    expect(calc("=SUMPRODUCT(--ISNUMBER(A1:A4))", g)).toBe(3);
+    expect(calc('=SUMPRODUCT((LEFT(B1:B4,1)="a")*C1:C4)', g)).toBe(-4);
+    expect(calc('=SUMPRODUCT(--ISNUMBER(SEARCH("a",B1:B4)))', g)).toBe(2);
+    expect(calc("=SUM(ABS(C1:C4))", g)).toBe(10);
+    expect(calc("=SUM(LEN(B:B))", g)).toBe(6);
+    expect(calc("=SUM(IF(C1:C4>0,C1:C4,0))", g)).toBe(6);
+    expect(calc("=MAX(IF(C1:C4<0,C1:C4))", g)).toBe(-1);
+    expect(calc("=SUM(IFERROR(1/C1:C4,0),IFERROR(1/A4:A4,1))", [...g.slice(0, 3), [null, null, 0]])).toBeCloseTo(-1 + 0.5 - 1 / 3 + 1, 10);
+    expect(calc('=SUM(COUNTIF(B1:B4,{"ab","x"}))', g)).toBe(2);
+    expect(calc('=SUMPRODUCT(1/COUNTIF(A1:A4,A1:A4))', [[1], [1], [2], [3]])).toBeCloseTo(3, 10);
+    expect(calc('=TEXTJOIN(",",TRUE,IF(C1:C4>0,B1:B4,""))', g)).toBe("x");
+    expect(calc('=INDEX(A1:A4,MATCH(1,(B1:B4="abc")*(C1:C4<0),0))', g)).toBe(45500);
+    expect(calc("=SUM(LARGE(C1:C4,{1,2}))", g)).toBe(6);
+  });
+  test("in a cell of its own it takes the cell in its row or column", () => {
+    const { s, engine } = book([[1, "one", "=A:A*10", "=VLOOKUP(A:A,A:B,2,FALSE)", "=IF(A1:A3>1,\"y\",\"n\")"], [2, "two", "=A:A*10", "=VLOOKUP(A:A,A:B,2,FALSE)", "=IF(A1:A3>1,\"y\",\"n\")"], [3, "three", null, "=A1:A2"]]);
+    put(s, "A5", "=A1:B1"); put(s, "C6", "=A1:B1*1");
+    engine.recalcAll();
+    expect(["C1", "C2", "D1", "D2", "E1", "E2"].map((r) => val(s, r))).toEqual([10, 20, "one", "two", "n", "y"]);
+    expect([err(s, "D3"), val(s, "A5"), err(s, "C6")]).toEqual(["#VALUE!", 1, "#VALUE!"]);
+  });
+  test("the same part in many totals is worked out once, on the right sheet", () => {
+    const { wb, s, engine } = book([[45000, "=SUMPRODUCT(--(YEAR(A1:A2)=2023))", "=SUMPRODUCT(--(YEAR(A1:A2)=2024))"], [45400, "=SUMPRODUCT(--(YEAR(Two!A1:A2)=2024))"]]);
+    const two = addSheet(wb, "Two", [[45401, "=SUMPRODUCT(--(YEAR(A1:A2)=2024))"], [45402]]);
+    engine.recalcAll();
+    expect([val(s, "B1"), val(s, "C1"), val(s, "B2"), val(two, "B1")]).toEqual([1, 1, 2, 2]);
+    put(s, "A1", 45401); engine.recalcAll();
+    expect([val(s, "B1"), val(s, "C1")]).toEqual([0, 2]);
+  });
+  test("IF still leaves the other branch alone", () => {
+    const { s, engine } = book([["=IF(TRUE,1,A1)", "=IFERROR(5,B1)", "=CHOOSE(1,7,C1)"]]);
+    engine.recalcAll();
+    expect([val(s, "A1"), val(s, "B1"), val(s, "C1")]).toEqual([1, 5, 7]);
+  });
+  test("an array formula for one cell is recalculated, one for several keeps the results of the file", () => {
+    const { s, engine } = book([[1], [2]]);
+    s.cells.set(1, { v: 0, f: "SUM(A1:A2*A1:A2)", arr: "B1", s: 0 });
+    s.cells.set(2, { v: 99, f: "A1:A2*2", arr: "C1:C2", s: 0 });
+    engine.recalcAll();
+    expect([val(s, "B1"), val(s, "C1")]).toEqual([5, 99]);
+  });
+  test("formulas Excel would read differently are saved as array formulas", () => {
+    const { wb, s, engine } = book();
+    wb.definedNames.push({ name: "Prices", ref: "Sheet1!$A$1:$A$9" });
+    const is = (f: string) => engine.needsArray(f, s);
+    for (const f of ["SUM(LEN(A1:A9))", "SUM(IF(A1:A9>0,B1:B9))", "MATCH(1,(A1:A9=1)*(B1:B9=2),0)", "SUM(Prices*2)", "SUMPRODUCT(IF(A1:A9>0,1,0))"]) expect(is(f), f).toBe(true);
+    for (const f of ["SUM(A1:A9)", "SUMPRODUCT(--(LEN(A1:A9)>2),B1:B9)", "SUMIF(A:A,B1,C:C)", "VLOOKUP(A:A,C:D,2,FALSE)", "A1:A9*2", "SUM(Prices)", "IF(A1>0,SUM(B1:B9),0)", 'SUM(COUNTIF(A1:A9,{"a","b"}))', "INDEX(A1:C9,MATCH(1,B1:B9,0),2)"]) expect(is(f), f).toBe(false);
+  });
+});
+
+test("more functions", () => {
+  const near = (f: string, n: number) => expect(calc("=" + f, [[1, 10], [2, 20], [3, 0.5], [5, 3], [8, 200], [4, 1], [4, 1], [-2, 7]]), f).toBeCloseTo(n, 7);
+  near("PMT(0.08/12,10,10000,0,1)", -1030.164327177952); near("PV(0.01,12,-100)", 1125.50774734846); near("FV(0.01,12,-100)", 1268.2503013197); near("NPER(0.01,-100,-1000,10000)", 60.0821228537617);
+  near("RATE(12,-100,1000)", 0.0292285407691583); near("RATE(10,100,-1000,-100,1)", -0.0262546972369838); near("IPMT(0.1/12,1,36,8000)", -66.6666666666667); near("PPMT(0.1/12,3,36,8000)+IPMT(0.1/12,3,36,8000)-PMT(0.1/12,36,8000)", 0);
+  near("IRR({-100,40,50,60})", 0.21647785418429); near("XIRR({-100,40,50,60},{39448,39508,39751,39859})", 0.7463075745026625); near("NPV(0.1,A1:A3)", 4.81592787377911);
+  near("PERCENTILE(A1:A8,0.3)", 2.1); near("QUARTILE(A1:A8,1)", 1.75); near("CORREL(A1:A3,B1:B3)", -0.487126112269748); near("MODE(A1:A8)", 4); near("RANK.AVG(4,A1:A8)", 3.5);
+  near("WEEKNUM(45657,2)", 53); near("ISOWEEKNUM(44927)", 52); near("YEARFRAC(DATE(2024,1,1),DATE(2024,7,1))", 0.5); near("DAYS360(DATE(2024,1,31),DATE(2024,3,31))", 60); near("NETWORKDAYS.INTL(45292,45322,7)", 23);
+  near("TIME(25,30,0)", 0.0625); near("SECOND(0.7601)", 33); near("GCD(12,18)", 6); near("LCM(4,6)", 12); near("COMBIN(5,2)", 10); near("MROUND(1.3,0.2)", 1.4);
+  expect([calc("=ADDRESS(5,28,2)"), calc('=ADDRESS(1,1,1,TRUE,"My Sheet")'), calc("=ROMAN(1999)"), calc("=DEC2BIN(-1)"), calc('=HEX2DEC("FF")'), calc("=FIXED(1234.567,1)"), calc('=TEXTBEFORE("a-b-c","-",-1)'), calc('=NUMBERVALUE("1.234,5",",",".")')]).toEqual(["AB$5", "'My Sheet'!$A$1", "MCMXCIX", "1111111111", 255, "1,234.6", "a-b", 1234.5]);
+  expect([calc("=DEVRESEL_ÖDEME(0,10,1000)"), calc("=ÇARPINIM(5)"), calc("=ÇOKEĞERMAK(A1:A2,A1:A2,\">0\")", [[3], [4]])]).toEqual([-100, 120, 4]);
+});

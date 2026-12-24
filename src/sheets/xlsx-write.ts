@@ -5,6 +5,7 @@ import { Workbook, Sheet, Cell, Xf, Font, Fill, Border, BorderSide, Color, key, 
 import { escapeXml, escapeXmlText } from "../docx/xml";
 import { Package, parseRels, resolveTarget } from "../docx/zip";
 import { formulaToFile, brokenFormula } from "./formula/tokens";
+import { Engine } from "./formula/engine";
 import { decodeText } from "./xlsx-read";
 import { relsPartOf, sheetParts, syncTables } from "./blocks";
 
@@ -138,7 +139,7 @@ function richText(xml: string): string {
 
 const ST_ERRORS = new Set(["#NULL!", "#DIV/0!", "#VALUE!", "#REF!", "#NAME?", "#NUM!", "#N/A", "#GETTING_DATA", "#SPILL!", "#CALC!"]);
 
-function cellXml(cell: Cell, r: number, c: number, sst: SstBuilder): string {
+function cellXml(cell: Cell, r: number, c: number, sst: SstBuilder, needsArray: (f: string) => boolean): string {
   const ref = cellRef(r, c);
   const sAttr = cell.s ? ` s="${cell.s}"` : "";
   let f = cell.rawF || "";
@@ -146,7 +147,8 @@ function cellXml(cell: Cell, r: number, c: number, sst: SstBuilder): string {
   if (cell.f !== undefined) {
     // "=SUM(" is kept as the text it is: as a formula it would make Excel report the file as damaged
     if (isError(v) && v.e === "#ERROR!" && brokenFormula(cell.f)) return `<c r="${ref}"${sAttr} t="s"><v>${sst.index("=" + cell.f)}</v></c>`;
-    f = `<f${cell.arr ? ` t="array" ref="${cell.arr}"` : ""}>${escapeXmlText(formulaToFile(cell.f))}</f>`;
+    const over = cell.arr || (needsArray(cell.f) ? ref : "");
+    f = `<f${over ? ` t="array" ref="${over}"` : ""}>${escapeXmlText(formulaToFile(cell.f))}</f>`;
   }
   if (v === null || v === undefined) return f ? `<c r="${ref}"${sAttr}>${f}</c>` : `<c r="${ref}"${sAttr}/>`;
   if (typeof v === "number") return `<c r="${ref}"${sAttr}>${f}<v>${isFinite(v) ? String(v) : "0"}</v></c>`;
@@ -173,6 +175,7 @@ class SstBuilder {
 }
 
 export function sheetXml(sheet: Sheet, wb: Workbook, sst: SstBuilder): string {
+  const engine = new Engine(wb), needsArray = (f: string) => engine.needsArray(f, sheet);
   const parts = new Map<string, string>();
   for (const rb of sheet.rawBlocks) parts.set(rb.name, (parts.get(rb.name) || "") + rb.xml);
   // sheetPr: tab colour (children order: tabColor, outlinePr, pageSetUpPr)
@@ -231,7 +234,7 @@ export function sheetXml(sheet: Sheet, wb: Workbook, sst: SstBuilder): string {
       if (info.level) at += ` outlineLevel="${info.level}"`;
     }
     if (!row.cells.length && !info) continue;
-    sd += `<row${at}>${row.cells.map(([c, cell]) => cellXml(cell, r, c, sst)).join("")}</row>`;
+    sd += `<row${at}>${row.cells.map(([c, cell]) => cellXml(cell, r, c, sst, needsArray)).join("")}</row>`;
   }
   sd += "</sheetData>";
   parts.set("sheetData", sd);
