@@ -14,6 +14,8 @@ export function setPrintPageSize(sect: SectProps) {
   styleEl.textContent = `@page { size: ${w}mm ${h}mm; margin: 0; }
 @media print {
   html, body, #app, #workspace, #pagearea { width: ${w}mm !important; min-width: 0 !important; max-width: ${w}mm !important; overflow: hidden !important; }
+  /* The page breaks are set already: the browser must not move a line to keep others company. */
+  .om-p { orphans: 1; widows: 1; }
   #doctitle, div[data-tauri-decorum-tb], .decorum-tb-btn { display: none !important; }
 }`;
 }
@@ -25,9 +27,16 @@ export function setPrintPageSize(sect: SectProps) {
 export async function printDocument(prepare: () => Promise<void>, restore: () => void) {
   await prepare();
   await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-  const done = () => { window.removeEventListener("afterprint", done); restore(); };
+  let restored = false;
+  const touch = ["pointermove", "pointerdown", "keydown"];
+  const done = () => {
+    window.removeEventListener("afterprint", done);
+    for (const t of touch) window.removeEventListener(t, done, true);
+    if (!restored) { restored = true; restore(); }
+  };
   window.addEventListener("afterprint", done);
   try { window.print(); } catch { done(); }
-  // Some webviews never fire afterprint; restore on a timer as a fallback.
-  setTimeout(done, 1500);
+  // Some webviews never fire afterprint, and some come back from print() while the dialog is still open:
+  // changing the pages then would change what is printed. The dialog is gone once the window gets input again.
+  setTimeout(() => { if (!restored) for (const t of touch) window.addEventListener(t, done, true); }, 1500);
 }

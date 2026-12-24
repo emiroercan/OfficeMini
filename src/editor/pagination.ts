@@ -10,7 +10,12 @@ import type { HeaderFooter } from "../docx/parse";
 
 export const paginationKey = new PluginKey<PagState>("pagination");
 
-export interface Break { pos: number; gap: number; inline: boolean; page: number; }
+/**
+ * `page`: the page that ends here; `gap`: height up to the text of the next one, `tail` of it on the new
+ * page; `sheets`: how many pages on that is (more than one after something taller than a page).
+ * `cell`/`row`: end of the table cell and row the break is in, when a row is split.
+ */
+export interface Break { pos: number; gap: number; inline: boolean; page: number; tail: number; sheets: number; cell?: number; row?: number; }
 export interface PagState { breaks: Break[]; pageCount: number; mode: "page" | "continuous"; }
 
 export interface PageGeom {
@@ -36,18 +41,30 @@ export function geometry(sect: SectProps, effMarT?: number, effMarB?: number): P
   };
 }
 
-function spacer(gap: number, inline: boolean): HTMLElement {
-  const el = document.createElement(inline ? "span" : "div");
-  el.className = "om-pagegap" + (inline ? " inline" : "");
-  el.style.setProperty("--gap", gap + "px");
-  if (inline) { el.style.display = "inline-block"; el.style.width = "100%"; el.style.verticalAlign = "top"; }
-  el.contentEditable = "false";
-  return el;
+function spacer(b: Break): HTMLElement {
+  const part = (gap: number, sheets: number) => {
+    const el = document.createElement(b.inline ? "span" : "div");
+    el.className = "om-pagegap" + (b.inline ? " inline" : "");
+    el.style.setProperty("--gap", gap + "px");
+    if (sheets !== 1) el.style.setProperty("--page-gap", sheets * PAGE_GAP + "px");
+    if (b.inline) { el.style.display = "inline-block"; el.style.width = "100%"; el.style.verticalAlign = "top"; }
+    el.contentEditable = "false";
+    return el;
+  };
+  // Inside a paragraph the spacer is a line, and a line that crosses the edge of the paper is printed
+  // on the next sheet as a whole: the text would come out lower than on screen by what was left of
+  // this one. So it ends just before the edge, and a second line makes the top margin.
+  const slack = 4, head = b.gap - b.tail - slack;
+  if (!b.inline || head < 30 || b.tail < 30) return part(b.gap, b.sheets);
+  const both = document.createElement("span");
+  both.contentEditable = "false";
+  both.append(part(head, b.sheets), part(b.tail + slack, 0));
+  return both;
 }
 
 function decorationsFor(doc: PMNode, breaks: Break[]): DecorationSet {
   return DecorationSet.create(doc, breaks.map((b, i) =>
-    Decoration.widget(b.pos, () => spacer(b.gap, b.inline), { side: -1, key: "pg" + i + ":" + b.pos + ":" + Math.round(b.gap) + (b.inline ? "i" : "b"), ignoreSelection: true })));
+    Decoration.widget(b.pos, () => spacer(b), { side: -1, key: "pg" + i + ":" + b.pos + ":" + Math.round(b.gap) + (b.inline ? "i" : "b") + b.sheets, ignoreSelection: true })));
 }
 
 // ---------------------------------------------------------------------------
@@ -58,6 +75,12 @@ interface LineBox { top: number; bottom: number; vtop: number; vbottom: number; 
 
 export interface MeasureResult { breaks: Break[]; pageCount: number; }
 
+/** What two blocks share of the space between them; a spacer put there keeps them from sharing it. */
+function collapse(a: Element | null, b: Element | null): number {
+  while (a?.classList.contains("om-pagegap")) a = a.previousElementSibling;
+  return a && b ? Math.min(parseFloat(getComputedStyle(a).marginBottom) || 0, parseFloat(getComputedStyle(b).marginTop) || 0) : 0;
+}
+
 /** Compute page breaks for the current DOM. Must be called after layout. */
 export function measure(view: EditorView, geom: PageGeom): MeasureResult {
   const dom = view.dom as HTMLElement;
@@ -65,14 +88,16 @@ export function measure(view: EditorView, geom: PageGeom): MeasureResult {
   const padTop = parseFloat(getComputedStyle(dom).paddingTop) || 0;
   const originTop = rect.top + padTop * zoomFactor; // content box top (visual client px)
   const contentH = geom.contentH;
-  const gapExtra = geom.effMarB + geom.effMarT; // page gap itself is added via CSS var
 
   // Existing spacers add height; subtract them to get raw (unpaginated) coordinates.
   const spacers = Array.from(dom.querySelectorAll<HTMLElement>(".om-pagegap")).map((s) => {
     const r = s.getBoundingClientRect();
-    return { top: (r.top - originTop) / zoomFactor, h: r.height / zoomFactor };
+    return { el: s, top: (r.top - originTop) / zoomFactor, h: r.height / zoomFactor, extra: s.tagName === "DIV" ? collapse(s.previousElementSibling, s.nextElementSibling) : 0 };
   });
-  const rawY = (vy: number) => { let d = 0; for (const s of spacers) if (s.top + s.h <= vy + 0.5) d += s.h; return vy - d; };
+  // Cells of a split row have spacers side by side: inside a cell only its own count.
+  let counts: ((s: HTMLElement) => boolean) | null = null;
+  // Letters can reach a little into the spacer above or below them, so its middle decides.
+  const rawY = (vy: number) => { let d = 0; for (const s of spacers) if (s.top + s.h / 2 <= vy && (!counts || counts(s.el))) d += s.h + s.extra; return vy - d; };
   const rel = (clientY: number) => (clientY - originTop) / zoomFactor;
 
   const breaks: Break[] = [];
@@ -80,12 +105,15 @@ export function measure(view: EditorView, geom: PageGeom): MeasureResult {
   let page = 1;
   let forcedNext = false;
 
-  const breakAt = (pos: number, rawTop: number, inline: boolean, marginTop = 0) => {
-    const boundary = pageStart + contentH;
-    const unused = Math.max(0, boundary - rawTop);
-    breaks.push({ pos, gap: Math.max(0, unused + gapExtra - marginTop), inline, page });
+  let inCell: { cell: number; row: number } | null = null;
+
+  const breakAt = (pos: number, rawTop: number, inline: boolean, shared = 0) => {
+    // Something taller than a page has run over the next ones: go on after those.
+    const used = rawTop - pageStart, sheets = Math.max(1, Math.ceil((used - 0.5) / geom.pageH));
+    page += sheets;
+    // The page gap itself is added via CSS var.
+    breaks.push({ pos, gap: Math.max(0, sheets * geom.pageH - used - shared), inline, page: page - 1, tail: geom.effMarT, sheets, ...inCell });
     pageStart = rawTop;
-    page++;
   };
 
   const lineBoxes = (el: HTMLElement): LineBox[] => {
@@ -95,7 +123,7 @@ export function measure(view: EditorView, geom: PageGeom): MeasureResult {
       acceptNode: (node) => {
         if (node.nodeType === 1) {
           const e = node as HTMLElement;
-          if (e.classList.contains("om-abs")) return NodeFilter.FILTER_REJECT;
+          if (e.classList.contains("om-abs") || e.classList.contains("om-pagebreak-label")) return NodeFilter.FILTER_REJECT;
           if (e.tagName === "IMG" || e.classList.contains("om-shape") || e.classList.contains("om-textbox") || e.classList.contains("om-pagebreak")) return NodeFilter.FILTER_ACCEPT;
           return NodeFilter.FILTER_SKIP;
         }
@@ -112,7 +140,8 @@ export function measure(view: EditorView, geom: PageGeom): MeasureResult {
     const arr = rects.map((r) => ({ vtop: rel(r.top), vbottom: rel(r.bottom) })).sort((a, b) => a.vtop - b.vtop);
     for (const r of arr) {
       const last = lines[lines.length - 1];
-      if (last && r.vtop < last.vbottom - 1) { last.vbottom = Math.max(last.vbottom, r.vbottom); last.vtop = Math.min(last.vtop, r.vtop); }
+      // With tight line spacing the letters of two lines overlap a little; those of one line do by more than half.
+      if (last && last.vbottom - r.vtop > Math.max(1, Math.min(r.vbottom - r.vtop, last.vbottom - last.vtop) / 2)) { last.vbottom = Math.max(last.vbottom, r.vbottom); last.vtop = Math.min(last.vtop, r.vtop); }
       else lines.push({ vtop: r.vtop, vbottom: r.vbottom, top: 0, bottom: 0 });
     }
     if (!lines.length) {
@@ -129,14 +158,23 @@ export function measure(view: EditorView, geom: PageGeom): MeasureResult {
     const padL = parseFloat(getComputedStyle(el).paddingLeft) || 0;
     const y = originTop + ((line.vtop + line.vbottom) / 2) * zoomFactor;
     const x = r.left + (padL + 1) * zoomFactor;
+    const start = pos + 1, end = pos + 1 + node.content.size, inside = (p: number) => p > start && p <= end;
     const p = view.posAtCoords({ left: x, top: y });
-    if (!p) return null;
-    const start = pos + 1, end = pos + 1 + node.content.size;
-    if (p.pos <= start || p.pos > end) return null;
-    return p.pos;
+    if (p && inside(p.pos)) return p.pos;
+    // Outside the window the browser cannot tell what is at a point, least of all in a table: look for the first character of the line.
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT), range = document.createRange();
+    while (walker.nextNode()) {
+      const t = walker.currentNode as Text, before = (o: number) => { range.setStart(t, o); range.setEnd(t, o + 1); return range.getBoundingClientRect().bottom <= y; };
+      if (!t.length || !view.dom.contains(t) || t.parentElement!.closest(".om-abs") || before(t.length - 1)) continue;
+      let lo = 0, hi = t.length - 1;
+      while (lo < hi) { const mid = (lo + hi) >> 1; if (before(mid)) lo = mid + 1; else hi = mid; }
+      const at = view.posAtDOM(t, lo);
+      return inside(at) ? at : null;
+    }
+    return null;
   };
 
-  const paginateLines = (pos: number, node: PMNode, el: HTMLElement, lines: LineBox[], marginTop: number) => {
+  const paginateLines = (pos: number, node: PMNode, el: HTMLElement, lines: LineBox[], shared: number) => {
     if (!lines.length) return;
     const keepLines = el.getAttribute("data-keeplines") === "1";
     let i = 0;
@@ -155,7 +193,7 @@ export function measure(view: EditorView, geom: PageGeom): MeasureResult {
       if (breakLine === i) {
         // Move the remainder (from line i) to the next page.
         if (lines[i].top > pageStart + 1) {
-          if (i === 0) breakAt(pos, lines[0].top, false, marginTop);
+          if (i === 0) breakAt(pos, lines[0].top, false, shared);
           else { const bp = posOfLine(el, lines[i], pos, node); if (bp === null) return; breakAt(bp, lines[i].top, true); }
         } else if (i === 0 && stay === 0) {
           // Already at the top and the first line does not fit (taller than a page): overflow.
@@ -180,10 +218,42 @@ export function measure(view: EditorView, geom: PageGeom): MeasureResult {
         continue;
       }
       const bp = posOfLine(el, lines[breakLine], pos, node);
-      if (bp === null) { if (lines[0].top > pageStart + 1) breakAt(pos, lines[0].top, false, marginTop); return; }
+      if (bp === null) { if (lines[0].top > pageStart + 1) breakAt(pos, lines[0].top, false, shared); return; }
       breakAt(bp, lines[breakLine].top, true);
       i = breakLine;
     }
+  };
+
+  /** Height of a row without the spacers in it: that of its tallest cell. */
+  const rowHeight = (rowEl: HTMLElement, rr: DOMRect): number => {
+    if (!rowEl.querySelector(".om-pagegap")) return rr.height / zoomFactor;
+    let h = 0;
+    for (const c of Array.from(rowEl.children) as HTMLElement[]) {
+      const last = c.lastElementChild;
+      if (!last) continue;
+      let own = (last.getBoundingClientRect().bottom - rr.top) / zoomFactor + (parseFloat(getComputedStyle(c).paddingBottom) || 0);
+      for (const s of spacers) if (c.contains(s.el)) own -= s.h + s.extra;
+      h = Math.max(h, own);
+    }
+    return h;
+  };
+
+  /** A row taller than a page goes on across pages, each cell by itself; the text after it follows the longest. */
+  const splitRow = (rowPos: number, row: PMNode, rowEl: HTMLElement) => {
+    const from = { page, pageStart, counts, inCell }, bottom = rawY(rel(rowEl.getBoundingClientRect().bottom));
+    let endPage = page, endUsed = 0;
+    row.forEach((cell, off) => {
+      const cellPos = rowPos + 1 + off, cellEl = view.nodeDOM(cellPos) as HTMLElement | null, last = cellEl?.lastElementChild;
+      if (!cellEl || !last) return;
+      page = from.page; pageStart = from.pageStart;
+      inCell = { cell: cellPos + cell.nodeSize, row: rowPos + row.nodeSize };
+      counts = (s) => cellEl.contains(s) || !rowEl.contains(s) && (!from.counts || from.counts(s));
+      walkBlocks(cellPos + 1, cell);
+      const used = rawY(rel(last.getBoundingClientRect().bottom)) + (parseFloat(getComputedStyle(cellEl).paddingBottom) || 0) - pageStart;
+      if (page > endPage) { endPage = page; endUsed = used; } else if (page === endPage) endUsed = Math.max(endUsed, used);
+    });
+    counts = from.counts; inCell = from.inCell;
+    page = endPage; pageStart = bottom - endUsed;
   };
 
   const walkBlocks = (parentPos: number, parent: PMNode) => {
@@ -192,16 +262,16 @@ export function measure(view: EditorView, geom: PageGeom): MeasureResult {
       const el = view.nodeDOM(pos) as HTMLElement | null;
       if (!el || !(el instanceof HTMLElement)) return;
       const r = el.getBoundingClientRect();
-      const marginTop = parseFloat(getComputedStyle(el).marginTop) || 0;
+      const shared = collapse(el.previousElementSibling, el);
       const top = rawY(rel(r.top));
       let bottom = rawY(rel(r.bottom));
       for (const f of Array.from(el.querySelectorAll<HTMLElement>(".om-float-left, .om-float-right"))) {
         bottom = Math.max(bottom, rawY(rel(f.getBoundingClientRect().bottom)));
       }
       const pbb = node.type === schema.nodes.paragraph && el.getAttribute("data-pbb") === "1";
-      if ((forcedNext || pbb) && pos > 0 && top > pageStart + 1) { breakAt(pos, top, false, marginTop); }
+      if ((forcedNext || pbb) && pos > 0 && top > pageStart + 1) { breakAt(pos, top, false, shared); }
       forcedNext = false;
-      const fits = bottom <= pageStart + contentH + 0.5;
+      const fits = bottom <= pageStart + contentH + 0.5 && !(node.type === schema.nodes.table && el.querySelector("td .om-pagegap"));
       if (node.type === schema.nodes.paragraph) {
         // Manual page breaks split the paragraph at the break element.
         const pbPositions: number[] = [];
@@ -213,11 +283,11 @@ export function measure(view: EditorView, geom: PageGeom): MeasureResult {
           for (let i = 0; i < pbPositions.length; i++) {
             const pbTop = rawY(rel(pbEls[i].getBoundingClientRect().top));
             const seg = lines.filter((l, idx) => idx >= lineFrom && l.bottom <= pbTop + 1);
-            paginateLines(pos, node, el, seg, marginTop);
+            paginateLines(pos, node, el, seg, shared);
             lineFrom += seg.length;
             const after = lines[lineFrom];
-            const nextTop = after ? after.top : pbTop;
-            breakAt(pbPositions[i] + 1, nextTop, true);
+            // The new page starts below the mark, where the spacer goes.
+            breakAt(pbPositions[i] + 1, rawY(rel(pbEls[i].getBoundingClientRect().bottom)) + (parseFloat(getComputedStyle(pbEls[i]).marginBottom) || 0), true);
             // Skip the line box that is the break element itself if measured as a line.
             if (after && Math.abs(after.top - pbTop) < 1 && after.bottom - after.top < 6) lineFrom++;
           }
@@ -226,33 +296,37 @@ export function measure(view: EditorView, geom: PageGeom): MeasureResult {
           return;
         }
         if (fits) return;
-        paginateLines(pos, node, el, lineBoxes(el), marginTop);
+        paginateLines(pos, node, el, lineBoxes(el), shared);
         return;
       }
       if (fits) return;
       if (node.type === schema.nodes.table) {
         let rowIdx = 0;
-        node.forEach((_row, roff) => {
+        node.forEach((row, roff) => {
           const rp = pos + 1 + roff;
           const rowEl = view.nodeDOM(rp) as HTMLElement | null;
           if (rowEl) {
             const rr = rowEl.getBoundingClientRect();
-            const rtop = rawY(rel(rr.top)), rbottom = rawY(rel(rr.bottom));
-            if (rbottom > pageStart + contentH + 0.5) {
-              if (rowIdx === 0) { if (top > pageStart + 1) breakAt(pos, top, false, marginTop); }
+            const rtop = rawY(rel(rr.top)), height = rowHeight(rowEl, rr);
+            if (rtop + height > pageStart + contentH + 0.5) {
+              if (rowIdx === 0) { if (top > pageStart + 1) breakAt(pos, top, false, shared); }
               else if (rtop > pageStart + 1) breakAt(rp, rtop, false);
+              if (height > contentH + 0.5) splitRow(rp, row, rowEl);
             }
           }
           rowIdx++;
         });
         return;
       }
-      if (top > pageStart + 1) breakAt(pos, top, false, marginTop);
+      if (top > pageStart + 1) breakAt(pos, top, false, shared);
     });
   };
 
   walkBlocks(0, view.state.doc);
-  return { breaks, pageCount: page };
+  // The last thing can be taller than a page as well.
+  const end = rawY(rel(rect.bottom)) - (parseFloat(getComputedStyle(dom).paddingBottom) || 0) - pageStart;
+  const last = dom.lastElementChild?.getBoundingClientRect(), used = last ? Math.min(end, rawY(rel(last.bottom)) - pageStart) : 0;
+  return { breaks, pageCount: page + Math.max(0, Math.ceil((used - 0.5) / geom.pageH) - 1) };
 }
 
 // ---------------------------------------------------------------------------
@@ -521,6 +595,7 @@ function applyPageStyle(view: EditorView, sect: SectProps): PageGeom {
   dom.style.width = geom.pageW + "px";
   dom.style.padding = `${geom.effMarT}px ${geom.marR}px ${geom.effMarB}px ${geom.marL}px`;
   dom.style.minHeight = geom.pageH + "px";
+  dom.style.setProperty("--content-h", geom.contentH + "px");
   dom.style.background = "transparent";
   return geom;
 }
@@ -531,6 +606,7 @@ function applyContinuous(view: EditorView, sect: SectProps) {
   dom.style.width = geom.pageW + "px";
   dom.style.padding = `28px ${geom.marR}px 60px ${geom.marL}px`;
   dom.style.minHeight = "";
+  dom.style.setProperty("--content-h", geom.contentH + "px");
   dom.style.background = "var(--paper)";
 }
 
@@ -624,7 +700,11 @@ export function pageAt(state: EditorState, pos: number): number {
   const st = paginationKey.getState(state);
   if (!st || st.mode !== "page") return 1;
   let page = 1;
-  for (const b of st.breaks) if (pos >= b.pos) page++; else break;
+  for (const b of st.breaks) {
+    if (pos < b.pos) break;
+    if (b.cell && pos >= b.cell && pos < b.row!) continue;   // in the cell beside
+    page = Math.max(page, b.page + 1);
+  }
   return page;
 }
 
@@ -632,8 +712,7 @@ export function pageAt(state: EditorState, pos: number): number {
 export function pageStartPos(state: EditorState, page: number): number {
   const st = paginationKey.getState(state);
   if (!st || page <= 1 || !st.breaks.length) return 0;
-  const b = st.breaks[Math.min(page - 2, st.breaks.length - 1)];
-  return b.pos;
+  return (st.breaks.find((b) => b.page + 1 >= page) || st.breaks[st.breaks.length - 1]).pos;
 }
 
 export function setViewMode(view: EditorView, mode: "page" | "continuous") {

@@ -268,7 +268,9 @@ div[data-tauri-decorum-tb] { pointer-events: none !important; background: transp
 .om-marker { display: inline; width: 0; height: 0; overflow: hidden; }
 .om-field { background: var(--field-bg); border-radius: 2px; }
 .om-opaque-inline { background: var(--opaque-bg); border: 1px dotted var(--opaque-border); border-radius: 2px; padding: 0 2px; }
-.om-shape { display: inline-block; vertical-align: text-bottom; background: repeating-linear-gradient(45deg, var(--shape-a), var(--shape-a) 6px, var(--shape-b) 6px, var(--shape-b) 12px); border: 1px dashed var(--guide); max-width: 100%; }
+.om-shape { display: inline-block; vertical-align: text-bottom; background: repeating-linear-gradient(45deg, var(--shape-a), var(--shape-a) 6px, var(--shape-b) 6px, var(--shape-b) 12px); border: 1px dashed var(--guide); max-width: 100%; box-sizing: border-box;
+  /* A cover page is often one drawing of the size of the paper: it and the page break after it have to fit on one page. */
+  max-height: calc(var(--content-h, 100000px) - 2.5em); }
 .om-opaque-block { border: 1px dashed var(--opaque-border); background: var(--opaque-bg); color: var(--opaque-fg); font: 12px var(--ui-font); padding: 4px 8px; margin: 2px 0; }
 .om-opaque-block:empty { display: none; }
 .om-img { display: inline-block; vertical-align: text-bottom; max-width: 100%; }
