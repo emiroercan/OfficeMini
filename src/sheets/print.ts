@@ -4,6 +4,7 @@
 import { Sheet, Range, key, colWidthChars, colHidden, charsToPx, rowHeightPx, mergeAt, inRange } from "./model";
 import { StyleResolver } from "./render-style";
 import { fontFamilyCss } from "./render-style";
+import { emptyStyle } from "./edit";
 import { el } from "../ui/widgets";
 import { showDialog } from "../ui/dialog-core";
 import { setDarkMode, isDarkMode } from "../docx/props";
@@ -64,7 +65,7 @@ export function printSheet(sheet: Sheet, styles: StyleResolver, range: Range | n
       for (let rr = r; rr <= Math.min(m.r2, rg.r2); rr++) for (const cc of cols) if (cc >= c && cc <= m.c2 && (rr !== r || cc !== c)) skip.add(key(rr, cc));
       cell = sheet.cells.get(key(m.r1, m.c1));
     }
-    const cs = styles.get(cell ? cell.s : 0);
+    const cs = styles.get(cell ? cell.s : emptyStyle(sheet, r, c));
     const rd = cell ? styles.render(cell, cs) : { text: "", color: null, align: null };
     const st: string[] = [];
     st.push(`font:${cs.italic ? "italic " : ""}${cs.bold ? "bold " : ""}${cs.fontSize}pt ${fontFamilyCss(cs.fontName)}`);

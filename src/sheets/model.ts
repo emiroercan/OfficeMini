@@ -15,7 +15,10 @@ export interface Cell {
   s: number;                // style index into Styles.xfs (0 = default)
   sh?: { si: number; ref?: string; master?: boolean }; // shared formula group (only from files)
   arr?: string;             // array formula range (preserved, not evaluated)
-  rich?: string;            // raw <is>/<si> rich-text XML when the string had formatting runs
+  rich?: string;            // raw <is>/<si> rich-text XML when the string had formatting runs (written only while it still says what `v` says)
+  rawF?: string;            // <f> element we do not model (what-if data tables), written back as it was
+  /** CSV: the field as the file had it. Written back while the value and format are still these, so an untouched cell never changes. */
+  csv?: { v: Value; s: number; text: string };
 }
 
 export interface RowInfo { height?: number; hidden?: boolean; style?: number; customHeight?: boolean; level?: number; }
@@ -35,6 +38,7 @@ export interface SheetView {
   active?: string;           // active cell
   selection?: string;        // sqref
   rightToLeft?: boolean;
+  extra?: string;            // other <sheetView> attributes from the file (showZeros, view, ...), kept as they were
 }
 
 export interface Sheet {
@@ -96,7 +100,20 @@ export interface Styles {
 
 export const DEFAULT_FONT: Font = { name: "Calibri", size: 11, bold: false, italic: false, underline: null, strike: false, color: null };
 
+/** `ref` is in file notation: English function names, "," separators, _xlfn. prefixes. */
 export interface DefinedName { name: string; ref: string; localSheetId: number | null; hidden: boolean; raw: string; sheet?: Sheet | null; }
+
+export interface CsvOptions {
+  delimiter: string; encoding: string; bom: boolean;
+  eol?: string;              // line ending of the file (CRLF for a new one)
+  finalEol?: boolean;        // the last line ended with a line ending
+  pad?: boolean;             // every line had the same number of fields: write them all, empty ones too
+  trailing?: number;         // empty columns to the right of the data
+  blankLines?: boolean;      // the file had fully blank lines (written blank, not as a row of delimiters)
+  quoteAll?: boolean;        // every field was in quotes
+  quoteEmpty?: boolean;      // ... the empty ones too
+  quoteSpaces?: boolean;     // fields with a space in them were in quotes
+}
 
 export interface Workbook {
   sheets: Sheet[];
@@ -117,7 +134,7 @@ export interface Workbook {
   sstPart: string | null;
   path: string | null;
   kind: "xlsx" | "csv";
-  csvOptions?: { delimiter: string; encoding: string; bom: boolean };
+  csvOptions?: CsvOptions;
   removed?: { part: string; rId: string }[];   // sheets deleted in this session (parts to drop on save)
 }
 
@@ -145,29 +162,27 @@ const REF_RE = /^(?:(?:'((?:[^']|'')+)'|([A-Za-z0-9_.À-￿]+))!)?(\$?)([A-Z]{1,
 const COL_RANGE_RE = /^(?:(?:'((?:[^']|'')+)'|([A-Za-z0-9_.À-￿]+))!)?(\$?)([A-Z]{1,3}):(\$?)([A-Z]{1,3})$/i;
 const ROW_RANGE_RE = /^(?:(?:'((?:[^']|'')+)'|([A-Za-z0-9_.À-￿]+))!)?(\$?)(\d+):(\$?)(\d+)$/;
 
+/** Put the corners of a reference in order; each "$" stays with its own coordinate. */
+export function normRef(r: RefParts): RefParts {
+  if (r.r1 > r.r2) { [r.r1, r.r2] = [r.r2, r.r1]; [r.absR1, r.absR2] = [r.absR2, r.absR1]; }
+  if (r.c1 > r.c2) { [r.c1, r.c2] = [r.c2, r.c1]; [r.absC1, r.absC2] = [r.absC2, r.absC1]; }
+  return r;
+}
+/** Parse "A1", "$A$1:B2", "A:C", "2:5", each with an optional sheet prefix. Null when it is not a cell that exists (A0, XFE1). */
 export function parseRef(text: string): RefParts | null {
+  const sheetOf = (m: RegExpExecArray) => (m[1] ? m[1].replace(/''/g, "'") : m[2] || null);
+  const ok = (r: RefParts): RefParts | null => (r.r1 >= 0 && r.r2 < MAXR && r.c1 >= 0 && r.c2 < MAXC ? r : null);
   let m = REF_RE.exec(text);
   if (m) {
-    const sheet = m[1] ? m[1].replace(/''/g, "'") : m[2] || null;
+    const sheet = sheetOf(m);
     const c1 = colIndex(m[4].toUpperCase()), r1 = parseInt(m[6], 10) - 1;
-    if (m[8]) {
-      const c2 = colIndex(m[8].toUpperCase()), r2 = parseInt(m[10], 10) - 1;
-      return { sheet, r1: Math.min(r1, r2), c1: Math.min(c1, c2), r2: Math.max(r1, r2), c2: Math.max(c1, c2), absC1: !!m[3], absR1: !!m[5], absC2: !!m[7], absR2: !!m[9], isRange: true };
-    }
-    return { sheet, r1, c1, r2: r1, c2: c1, absC1: !!m[3], absR1: !!m[5], absC2: !!m[3], absR2: !!m[5], isRange: false };
+    if (m[8]) return ok(normRef({ sheet, r1, c1, r2: parseInt(m[10], 10) - 1, c2: colIndex(m[8].toUpperCase()), absC1: !!m[3], absR1: !!m[5], absC2: !!m[7], absR2: !!m[9], isRange: true }));
+    return ok({ sheet, r1, c1, r2: r1, c2: c1, absC1: !!m[3], absR1: !!m[5], absC2: !!m[3], absR2: !!m[5], isRange: false });
   }
   m = COL_RANGE_RE.exec(text);
-  if (m) {
-    const sheet = m[1] ? m[1].replace(/''/g, "'") : m[2] || null;
-    const c1 = colIndex(m[4].toUpperCase()), c2 = colIndex(m[6].toUpperCase());
-    return { sheet, r1: 0, c1: Math.min(c1, c2), r2: MAXR - 1, c2: Math.max(c1, c2), absC1: !!m[3], absR1: true, absC2: !!m[5], absR2: true, isRange: true, colOnly: true };
-  }
+  if (m) return ok(normRef({ sheet: sheetOf(m), r1: 0, c1: colIndex(m[4].toUpperCase()), r2: MAXR - 1, c2: colIndex(m[6].toUpperCase()), absC1: !!m[3], absR1: true, absC2: !!m[5], absR2: true, isRange: true, colOnly: true }));
   m = ROW_RANGE_RE.exec(text);
-  if (m) {
-    const sheet = m[1] ? m[1].replace(/''/g, "'") : m[2] || null;
-    const r1 = parseInt(m[4], 10) - 1, r2 = parseInt(m[6], 10) - 1;
-    return { sheet, r1: Math.min(r1, r2), c1: 0, r2: Math.max(r1, r2), c2: MAXC - 1, absC1: true, absR1: !!m[3], absC2: true, absR2: !!m[5], isRange: true, rowOnly: true };
-  }
+  if (m) return ok(normRef({ sheet: sheetOf(m), r1: parseInt(m[4], 10) - 1, c1: 0, r2: parseInt(m[6], 10) - 1, c2: MAXC - 1, absC1: true, absR1: !!m[3], absC2: true, absR2: !!m[5], isRange: true, rowOnly: true }));
   return null;
 }
 
@@ -191,7 +206,9 @@ export function rangeRefShort(rg: Range): string {
 }
 
 export function quoteSheet(name: string): string {
-  return /^[A-Za-z_][A-Za-z0-9_.]*$/.test(name) ? name : "'" + name.replace(/'/g, "''") + "'";
+  // names that read as a cell (Q1), an R1C1 reference or a constant need quotes too
+  const plain = /^[A-Za-z_][A-Za-z0-9_.]*$/.test(name) && !/^([A-Za-z]{1,3}\d+|[Rr]\d*([Cc]\d*)?|[Cc]\d*|true|false)$/i.test(name);
+  return plain ? name : "'" + name.replace(/'/g, "''") + "'";
 }
 export function normRange(a: { r: number; c: number }, b: { r: number; c: number }): Range {
   return { r1: Math.min(a.r, b.r), c1: Math.min(a.c, b.c), r2: Math.max(a.r, b.r), c2: Math.max(a.c, b.c) };

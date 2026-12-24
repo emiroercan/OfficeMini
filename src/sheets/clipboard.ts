@@ -2,14 +2,15 @@
 // and behave like Google Sheets: relative references shift with the paste
 // offset, cut keeps them. External pastes use TSV (and HTML tables).
 import { Workbook, Sheet, Cell, Range, key, Value, isError, MAXR, MAXC, visibleRows, visibleCols, visibleRowsFrom, visibleColsFrom } from "./model";
-import { shiftFormula } from "./formula/tokens";
+import { shiftFormula, qualifyRefs } from "./formula/tokens";
+import { parseCsv } from "./csv";
 import { CellChange, boundRange, xfWith, inputCell, StylePatch } from "./edit";
 import { formatValue, formatCodeFor, editText } from "./numfmt";
 import { StyleResolver } from "./render-style";
 
 /** r / c: position inside the (compacted) clip; sr / sc: the sheet cell it was copied from. */
 export interface ClipCell { r: number; c: number; cell: Cell | null; sr: number; sc: number; }
-export interface ClipData { sheet: string; range: Range; cells: ClipCell[]; cut: boolean; styles: { xf: any; font: any; fill: any; border: any; numFmt: string }[]; text?: string; }
+export interface ClipData { sheet: Sheet; range: Range; cells: ClipCell[]; cut: boolean; styles: { xf: any; font: any; fill: any; border: any; numFmt: string }[]; text?: string; }
 
 let internal: ClipData | null = null;
 let internalToken = "";
@@ -42,7 +43,7 @@ export function copyRange(wb: Workbook, sheet: Sheet, range0: Range, cut: boolea
   }
   const clipRange: Range = whole ? { ...range } : { r1: range.r1, c1: range.c1, r2: range.r1 + Math.max(1, rows.length) - 1, c2: range.c1 + Math.max(1, cols.length) - 1 };
   // A cut moves a block; with hidden cells in between there is no block to move, so it copies.
-  internal = { sheet: sheet.name, range: clipRange, cells, cut: cut && whole, styles: styleList };
+  internal = { sheet, range: clipRange, cells, cut: cut && whole, styles: styleList };
   internalToken = "om-sheets-" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
   // text/plain: TSV of displayed values; text/html: table with basic styles.
   // The table also says where it came from, in attributes: the marker that lets this window
@@ -59,12 +60,13 @@ export function copyRange(wb: Workbook, sheet: Sheet, range0: Range, cut: boolea
       const cell = inSel(r, c) ? sheet.cells.get(key(r, c)) : undefined;
       const cs = styles.get(cell ? cell.s : 0);
       const text = cell ? styles.render(cell, cs).text : "";
-      fields.push(text.replace(/\t/g, " ").replace(/\r?\n/g, " "));
+      // several cells: a line break or tab inside one is quoted, the way Excel does and reads it
+      fields.push(rows.length * cols.length > 1 && /[\t\r\n]|^"/.test(text) ? '"' + text.replace(/"/g, '""') + '"' : text);
       const st: string[] = [];
       if (cs.bold) st.push("font-weight:bold"); if (cs.italic) st.push("font-style:italic"); if (cs.color) st.push("color:" + cs.color); if (cs.fill) st.push("background:" + cs.fill);
       if (cs.halign && cs.halign !== "general") st.push("text-align:" + cs.halign);
       const src = cell && cell.f !== undefined ? ` ${FORMULA_ATTR}="${escapeAttr(cell.f)}" ${AT_ATTR}="${r},${c}"` : "";
-      html += `<td${src}${st.length ? ` style="${st.join(";")}"` : ""}>${escapeHtml(text)}</td>`;
+      html += `<td${src}${st.length ? ` style="${st.join(";")}"` : ""}>${escapeHtml(text).replace(/\r?\n/g, "<br>")}</td>`;
     }
     html += "</tr>";
     lines.push(fields.join("\t"));
@@ -101,24 +103,52 @@ export interface CopiedFormula { f: string; r: number; c: number; }
  */
 export function parseFormulas(html: string | null): (CopiedFormula | null)[][] | null {
   if (!html || !html.includes(FORMULA_ATTR + "=")) return null;
+  const grid = tableCells(html);
+  let any = false;
+  const out = grid?.map((row) => row.map((td) => {
+    const f = td?.getAttribute(FORMULA_ATTR), at = /^(\d+),(\d+)$/.exec(td?.getAttribute(AT_ATTR) || "");
+    if (!f || !at) return null;
+    any = true;
+    return { f, r: parseInt(at[1], 10), c: parseInt(at[2], 10) };
+  }));
+  return any ? out! : null;
+}
+
+/** The first table of the HTML as a grid of its cells; null where a cell above or to the left reaches over. */
+function tableCells(html: string): (HTMLTableCellElement | null)[][] | null {
   try {
     const table = new DOMParser().parseFromString(html, "text/html").querySelector("table");
     if (!table) return null;
-    const out: (CopiedFormula | null)[][] = [];
-    let any = false;
-    for (const tr of Array.from(table.querySelectorAll("tr"))) {
-      const row: (CopiedFormula | null)[] = [];
-      for (const td of Array.from(tr.children)) {
-        if (!/^t[dh]$/i.test(td.tagName)) continue;
-        const f = td.getAttribute(FORMULA_ATTR), at = /^(\d+),(\d+)$/.exec(td.getAttribute(AT_ATTR) || "");
-        if (f && at) { row.push({ f, r: parseInt(at[1], 10), c: parseInt(at[2], 10) }); any = true; } else row.push(null);
-        const span = parseInt(td.getAttribute("colspan") || "1", 10) || 1;
-        for (let i = 1; i < span; i++) row.push(null);
+    const out: (HTMLTableCellElement | null)[][] = Array.from(table.rows, () => []);
+    Array.from(table.rows).forEach((tr, i) => {
+      let c = 0;
+      for (const td of Array.from(tr.cells)) {
+        while (out[i][c] !== undefined) c++;
+        const w = Math.max(1, Math.min(1000, td.colSpan || 1)), h = Math.max(1, Math.min(out.length - i, td.rowSpan || 1));
+        for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) out[i + y][c + x] = y || x ? null : td;
+        c += w;
       }
-      out.push(row);
-    }
-    return any ? out : null;
+    });
+    return out.map((row) => Array.from(row, (td) => td ?? null));
   } catch { return null; }
+}
+
+/** The text a browser would show for a cell: source line breaks are spaces, <br> and blocks are line breaks. */
+function cellText(td: Element): string {
+  let out = "";
+  const walk = (n: Node) => {
+    if (n.nodeType === 3) { out += (n.nodeValue || "").replace(/[ \t\r\n]+/g, " "); return; }
+    if (n.nodeType !== 1) return;
+    const tag = (n as Element).tagName;
+    if (tag === "BR") { out += "\n"; return; }
+    if (tag === "STYLE" || tag === "SCRIPT") return;
+    const block = /^(P|DIV|LI|TR|H\d)$/.test(tag);
+    if (block && out && !out.endsWith("\n")) out += "\n";
+    n.childNodes.forEach(walk);
+    if (block && !out.endsWith("\n")) out += "\n";
+  };
+  td.childNodes.forEach(walk);
+  return out.replace(/\u00a0/g, " ").replace(/ *\n */g, "\n").trim();
 }
 
 export type PasteMode = "all" | "values" | "formats" | "formulas" | "transpose";
@@ -136,7 +166,7 @@ export type PasteMode = "all" | "values" | "formats" | "formulas" | "transpose";
 function pasteRows(sheet: Sheet, from: number, count: number): number[] { return visibleRowsFrom(sheet, from, count); }
 function pasteCols(sheet: Sheet, from: number, count: number): number[] { return visibleColsFrom(sheet, from, count); }
 
-export function pasteInternal(wb: Workbook, sheet: Sheet, target: Range, mode: PasteMode): { changes: CellChange[]; resultRange: Range; cutSource: { sheet: string; range: Range } | null } {
+export function pasteInternal(wb: Workbook, sheet: Sheet, target: Range, mode: PasteMode): { changes: CellChange[]; resultRange: Range; cutSource: { sheet: Sheet; range: Range } | null } {
   const clip = internal!;
   const h = clip.range.r2 - clip.range.r1 + 1, w = clip.range.c2 - clip.range.c1 + 1;
   // the target's size is what can be seen of it
@@ -153,7 +183,8 @@ export function pasteInternal(wb: Workbook, sheet: Sheet, target: Range, mode: P
     // Same workbook: style indices are valid as-is (clipboard survives sheet switches).
     return cell.s;
   };
-  const srcSheetIsThis = clip.sheet.toLowerCase() === sheet.name.toLowerCase();
+  // Moving a formula does not change what it refers to; on another sheet that takes the sheet's name.
+  const moved = (f: string) => (clip.sheet === sheet ? f : qualifyRefs(f, clip.sheet.name));
   for (let rr = 0; rr < repR; rr++) for (let cc = 0; cc < repC; cc++) {
     for (const cc0 of clip.cells) {
       const pr = transpose ? cc0.c : cc0.r, pc = transpose ? cc0.r : cc0.c;
@@ -167,61 +198,30 @@ export function pasteInternal(wb: Workbook, sheet: Sheet, target: Range, mode: P
       let cell: Cell;
       if (mode === "values") cell = { v: src.v, s: existing ? existing.s : 0 };
       else if (mode === "formats") { if (!existing) { changes.push({ r, c, cell: { v: null, s: mapStyle(src) } }); continue; } cell = { ...existing, s: mapStyle(src) }; }
-      else if (mode === "formulas") cell = { v: src.f ? null : src.v, f: src.f ? (clip.cut ? src.f : shiftFormula(src.f, dr, dc)) : undefined, s: existing ? existing.s : 0 };
-      else { cell = { ...src, s: mapStyle(src) }; if (src.f) { cell.f = clip.cut ? src.f : shiftFormula(src.f, dr, dc); if (!clip.cut) cell.v = null; } }
+      else if (mode === "formulas") cell = { v: src.f ? null : src.v, f: src.f ? (clip.cut ? moved(src.f) : shiftFormula(src.f, dr, dc)) : undefined, s: existing ? existing.s : 0 };
+      else { cell = { ...src, s: mapStyle(src) }; if (src.f) { cell.f = clip.cut ? moved(src.f) : shiftFormula(src.f, dr, dc); if (!clip.cut) cell.v = null; } }
       if (cell.f === undefined) delete cell.f;
-      delete cell.sh; delete cell.arr;
+      delete cell.sh; delete cell.arr; delete cell.rawF;
       changes.push({ r, c, cell });
     }
   }
   const resultRange: Range = { r1: rows[0] ?? target.r1, c1: cols[0] ?? target.c1, r2: rows[rows.length - 1] ?? target.r1, c2: cols[cols.length - 1] ?? target.c1 };
-  void styleMap; void srcSheetIsThis;
+  void styleMap;
   return { changes, resultRange, cutSource: clip.cut ? { sheet: clip.sheet, range: clip.range } : null };
 }
 
 /** Parse external clipboard content (HTML table preferred, else TSV) into a value grid. */
 export function parseExternal(html: string | null, text: string): string[][] {
   if (html && /<table/i.test(html)) {
-    try {
-      const doc = new DOMParser().parseFromString(html, "text/html");
-      const table = doc.querySelector("table");
-      if (table) {
-        const rows: string[][] = [];
-        for (const tr of Array.from(table.querySelectorAll("tr"))) {
-          const cells: string[] = [];
-          for (const td of Array.from(tr.children)) {
-            if (!/^t[dh]$/i.test(td.tagName)) continue;
-            const span = parseInt(td.getAttribute("colspan") || "1", 10) || 1;
-            cells.push((td as HTMLElement).innerText.replace(/ /g, " ").trim());
-            for (let i = 1; i < span; i++) cells.push("");
-          }
-          rows.push(cells);
-        }
-        if (rows.length) return rows;
-      }
-    } catch { /* fall through */ }
+    const grid = tableCells(html);
+    // part of a web page - text around the table, or several tables: its plain text has all of it
+    const body = new DOMParser().parseFromString(html, "text/html").body;
+    body.querySelector("table")?.remove();
+    body.querySelectorAll("style, script").forEach((e) => e.remove());
+    const more = !!(body.textContent || "").trim() && !!text.trim();
+    if (grid?.length && !more) return grid.map((row) => row.map((td) => (td ? cellText(td) : "")));
   }
-  const t = text.replace(/\r\n?/g, "\n");
-  const lines = t.endsWith("\n") ? t.slice(0, -1).split("\n") : t.split("\n");
-  // Quoted TSV fields with embedded newlines
-  const rows: string[][] = [];
-  let cur: string[] | null = null, field = "", q = false;
-  for (const line of lines) {
-    if (!cur) cur = [];
-    let i = 0;
-    while (i < line.length) {
-      const ch = line[i];
-      if (q) { if (ch === '"') { if (line[i + 1] === '"') { field += '"'; i += 2; continue; } q = false; i++; continue; } field += ch; i++; continue; }
-      if (ch === '"' && field === "") { q = true; i++; continue; }
-      if (ch === "\t") { cur.push(field); field = ""; i++; continue; }
-      field += ch; i++;
-    }
-    if (q) { field += "\n"; continue; }
-    cur.push(field); field = "";
-    rows.push(cur); cur = null;
-  }
-  if (cur) { cur.push(field); rows.push(cur); }
-  return rows;
+  return parseCsv(text, "\t");   // quoted fields with line breaks in them, and quotes that are just quotes
 }
 
 /**

@@ -3,7 +3,8 @@
 import { Sheet, Range, key, MAXR, MAXC, Cell, isError } from "./model";
 import { StyleResolver } from "./render-style";
 import { el, showPopup, PopupHandle } from "../ui/widgets";
-import { parseLocaleNumber } from "./numfmt";
+import { parseLocaleNumber, foldText } from "./numfmt";
+import type { LineMap } from "./formula/tokens";
 
 /** Contiguous block of non-empty cells around (r, c) — what Ctrl+A / filter / sort work on. */
 export function dataBlock(sheet: Sheet, r: number, c: number): Range {
@@ -84,8 +85,7 @@ export type FormulaRowTest = (formula: string, row: number) => boolean;
 function condMatches(cond: Condition, cell: Cell | undefined, text: string, row: number, test?: FormulaRowTest): boolean {
   const num = (s: string) => parseLocaleNumber(s.trim());
   const cellNum = cell && typeof cell.v === "number" ? cell.v : null;
-  const fold = (s: string) => s.toLocaleLowerCase("tr").replace(/i̇/g, "i");
-  const t = fold(text), a = fold(cond.v1 || "");
+  const t = foldText(text), a = foldText(cond.v1 || "");
   switch (cond.op) {
     case "isEmpty": return text === "";
     case "isNotEmpty": return text !== "";
@@ -120,6 +120,13 @@ function isActive(f: ColumnFilter): boolean { return f.values !== null || !!(f.c
 
 const filterStates = new WeakMap<Sheet, FilterState>();
 export function filterState(sheet: Sheet): FilterState { let s = filterStates.get(sheet); if (!s) { s = new Map(); filterStates.set(sheet, s); } return s; }
+export function setFilterState(sheet: Sheet, st: FilterState) { filterStates.set(sheet, st); }
+/** Columns were inserted, deleted or moved: the criteria go with their columns. */
+export function mapFilterState(st: FilterState, map: LineMap): FilterState {
+  const out: FilterState = new Map();
+  for (const [c, f] of st) { const to = map.to(c); if (to !== null) out.set(to, f); }
+  return out;
+}
 export function clearFilterState(sheet: Sheet) { filterStates.delete(sheet); sheet.hiddenRowsByFilter = new Set(); }
 
 /**
@@ -128,7 +135,7 @@ export function clearFilterState(sheet: Sheet) { filterStates.delete(sheet); she
  * block, and so must we, or every row past the stored ref stays visible however it is filtered.
  * Extends the range's bottom down through non-blank rows, stopping at the first fully-blank one.
  */
-function filterBottom(sheet: Sheet, af: Range): number {
+export function filterBottom(sheet: Sheet, af: Range): number {
   let r2 = Math.min(af.r2, MAXR - 1);
   const maxR = Math.max(sheet.maxRow, af.r1);
   while (r2 < maxR) {
@@ -260,10 +267,10 @@ export function showFilterPopup(ctx: FilterPopupCtx): PopupHandle {
     const rows: { text: string; label: HTMLLabelElement; cb: HTMLInputElement }[] = [];
     const render = () => {
       list.innerHTML = "";
-      const q = search.value.toLocaleLowerCase();
+      const q = foldText(search.value);
       let shown = 0;
       for (const v of values) {
-        if (q && !v.text.toLocaleLowerCase().includes(q)) continue;
+        if (q && !foldText(v.text).includes(q)) continue;
         shown++;
         if (shown > 1000) { list.appendChild(el("div", { class: "item", style: { color: "var(--ui-muted)" } }, `… ${values.length - 1000} more (use search)`)); break; }
         const cb = el("input", { type: "checkbox" });
@@ -278,19 +285,19 @@ export function showFilterPopup(ctx: FilterPopupCtx): PopupHandle {
     const allRow = el("div", { class: "row", style: { padding: "4px 0", gap: "12px" } });
     const selAll = el("a", { href: "#", style: { color: "var(--ui-accent)" } }, "Select all");
     const selNone = el("a", { href: "#", style: { color: "var(--ui-accent)" } }, "Clear");
-    selAll.addEventListener("click", (e) => { e.preventDefault(); beforeSearch = null; const q = search.value.toLocaleLowerCase(); for (const v of values) if (!q || v.text.toLocaleLowerCase().includes(q)) selected.add(v.text); render(); });
-    selNone.addEventListener("click", (e) => { e.preventDefault(); beforeSearch = null; const q = search.value.toLocaleLowerCase(); for (const v of values) if (!q || v.text.toLocaleLowerCase().includes(q)) selected.delete(v.text); render(); });
+    selAll.addEventListener("click", (e) => { e.preventDefault(); beforeSearch = null; const q = foldText(search.value); for (const v of values) if (!q || foldText(v.text).includes(q)) selected.add(v.text); render(); });
+    selNone.addEventListener("click", (e) => { e.preventDefault(); beforeSearch = null; const q = foldText(search.value); for (const v of values) if (!q || foldText(v.text).includes(q)) selected.delete(v.text); render(); });
     allRow.append(selAll, selNone, el("span", { style: { flex: "1" } }), el("span", { style: { color: "var(--ui-muted)" } }, `${values.length} values`));
     popup.append(allRow, list);
     // Typing a search term selects exactly the matches (and nothing else); clearing the box
     // puts back the selection the search started from, so a mistyped search costs nothing.
     let beforeSearch: Set<string> | null = null;
     search.addEventListener("input", () => {
-      const q = search.value.toLocaleLowerCase();
+      const q = foldText(search.value);
       if (q) {
         if (!beforeSearch) beforeSearch = new Set(selected);
         selected.clear();
-        for (const v of values) if (v.text.toLocaleLowerCase().includes(q)) selected.add(v.text);
+        for (const v of values) if (foldText(v.text).includes(q)) selected.add(v.text);
       } else if (beforeSearch) {
         selected.clear();
         for (const t of beforeSearch) selected.add(t);

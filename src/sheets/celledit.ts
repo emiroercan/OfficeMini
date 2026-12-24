@@ -4,7 +4,7 @@
 // and function names autocomplete.
 import { Grid } from "./grid";
 import { Range, parseRef, cellRef, rangeRef, rangeRefShort, quoteSheet, MAXR, MAXC } from "./model";
-import { formulaRefs, tokenize } from "./formula/tokens";
+import { formulaRefs, tokenize, foldName, functionName } from "./formula/tokens";
 import { FUNCTION_NAMES } from "./formula/engine";
 import { el, showPopup, PopupHandle, closeAllPopups } from "../ui/widgets";
 import { fontFamilyCss } from "./render-style";
@@ -79,6 +79,8 @@ export class CellEditor {
   private lastValue = "";
   /** Set by the app while a mouse-select happens during formula entry. */
   suppressBlur = false;
+  /** What the cell held when the edit began; null when typing replaced it. Leaving it at that changes nothing. */
+  initial: string | null = null;
 
   constructor(host: EditorHost, editEl: HTMLTextAreaElement, fbarEl: HTMLTextAreaElement) {
     this.host = host; this.el = editEl; this.fbar = fbarEl;
@@ -117,6 +119,7 @@ export class CellEditor {
     this.inFbar = fromFbar;
     this.host.onBegin?.();
     const text = seed !== null ? seed : (initialText ?? this.fbar.value);
+    this.initial = seed === null ? text : null;
     this.setText(text);
     this.placeOverlay();
     this.el.style.display = "block";
@@ -170,9 +173,12 @@ export class CellEditor {
   finish(move: { dr: number; dc: number } | null, commit: boolean) {
     if (!this.active) return;
     let text = this.text;
-    if (commit) {
-      // A leading "+" starts a formula (Excel/Lotus habit): "+A1" commits as "=A1".
-      if (text.startsWith("+")) text = "=" + text.slice(1);
+    if (commit && text !== this.initial) {
+      // A leading "+" starts a formula (Excel/Lotus habit): "+A1" commits as "=A1". A number with
+      // its sign is just that number, and +90 (212) 555 00 11 is a phone number.
+      const rest = text.slice(1).trim();
+      const phone = /^[\d\s().-]+$/.test(rest) && rest.replace(/\D/g, "").length >= 8;
+      if (text.startsWith("+") && rest && !phone && !/^[\d.,]+\s*%?$/.test(rest)) text = "=" + rest;
       text = closeOpenParens(text);
     }
     this.active = false;
@@ -400,9 +406,9 @@ export class CellEditor {
     const before = ta.value.slice(0, ta.selectionStart);
     const m = /(?:^=|[(+\-*/^&,;<>=])\s*([A-Za-zÇĞİÖŞÜçğıöşü_][A-Za-z0-9ÇĞİÖŞÜçğıöşü_.]*)$/.exec(before);
     if (!m || m[1].length < 1) { this.closePopup(); this.showFunctionHint(); return; }
-    const prefix = m[1].toUpperCase().replace(/İ/g, "I");
-    const items = FUNCTION_NAMES.filter((f) => f.startsWith(prefix)).slice(0, 12);
-    if (!items.length || (items.length === 1 && items[0] === prefix)) { this.closePopup(); this.showFunctionHint(); return; }
+    const prefix = foldName(m[1]);
+    const items = FUNCTION_NAMES.filter((f) => foldName(f).startsWith(prefix)).slice(0, 12);
+    if (!items.length || (items.length === 1 && foldName(items[0]) === prefix)) { this.closePopup(); this.showFunctionHint(); return; }
     // Keep the highlighted entry when the list itself has not changed, so re-evaluating the
     // completion never moves the selection out from under the arrow keys.
     const same = items.length === this.popupItems.length && items.every((f, i) => f === this.popupItems[i]);
@@ -419,7 +425,7 @@ export class CellEditor {
       popup.innerHTML = "";
       popup.classList.add("fn-popup");
       this.popupItems.forEach((name, i) => {
-        const row = el("div", { class: "item" + (i === this.popupSel ? " sel" : "") }, name, el("small", null, (FUNC_HELP[name] || "").replace(/^[A-Z0-9._]+/, "")));
+        const row = el("div", { class: "item" + (i === this.popupSel ? " sel" : "") }, name, el("small", null, (FUNC_HELP[functionName(name)] || "").replace(/^[A-Z0-9._]+/, "")));
         row.addEventListener("mousedown", (e) => { e.preventDefault(); this.popupSel = i; this.acceptCompletion(); });
         popup.appendChild(row);
       });
@@ -457,7 +463,7 @@ export class CellEditor {
     for (let i = before.length - 1; i >= 0; i--) {
       const ch = before[i];
       if (ch === ")") depth++;
-      else if (ch === "(") { if (depth === 0) { const mm = /([A-Za-z_][A-Za-z0-9_.]*)$/.exec(before.slice(0, i)); if (mm) { name = mm[1].toUpperCase(); break; } } else depth--; }
+      else if (ch === "(") { if (depth === 0) { const mm = /([A-Za-zÇĞİÖŞÜçğıöşü_][A-Za-z0-9ÇĞİÖŞÜçğıöşü_.]*)$/.exec(before.slice(0, i)); if (mm) { name = functionName(mm[1]); break; } } else depth--; }
     }
     if (!name || !FUNC_HELP[name]) return;
     const anchor = (this.inFbar ? this.fbar : this.el).getBoundingClientRect();

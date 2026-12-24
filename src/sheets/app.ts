@@ -9,15 +9,18 @@ import {
 } from "./model";
 import { loadXlsx } from "./xlsx-read";
 import { writeXlsx } from "./xlsx-write";
-import { csvToWorkbook, blankWorkbook, sheetToCsv, encodeCsv } from "./csv";
+import { csvToWorkbook, blankWorkbook, sheetToCsv, encodeCsv, csvCellText, isIdText, CsvOptions } from "./csv";
 import { StyleResolver } from "./render-style";
 import { Engine } from "./formula/engine";
-import { History, Entry, CellChange, cellsEntry, styleEntry, StylePatch, ValueConverter, inputCell, structuralEntry, insertDelete, moveColsRows, renameSheet, fillChanges, sortChanges, clearChanges, boundRange, xfWith, SelSnapshot, movedCell } from "./edit";
+import {
+  History, Entry, CellChange, cellsEntry, styleEntry, StylePatch, ValueConverter, inputCell, structuralEntry, layoutEntry, linksEntry, combine, insertDelete, deleteRuns, moveColsRows, moveCellRefs,
+  renameSheet, removeSheet, duplicateSheet as copySheet, fillChanges, sortChanges, sortOrder, movedLinks, hasMerges, clearChanges, boundRange, emptyStyle, xfWith, SelSnapshot, movedCell,
+} from "./edit";
 import { copyRange, pasteInternal, pasteExternal, parseExternal, parseFormulas, isOurHtml, isSheetHtml, internalClip, clearInternalClip, cancelCut, PasteMode } from "./clipboard";
-import { setLocale, locale, detectLocale, LOCALES, presets, formatValue, editText, parseInput, todaySerial, nowSerial, isDateFormat } from "./numfmt";
+import { setLocale, locale, detectLocale, LOCALES, presets, formatValue, editText, parseInput, todaySerial, nowSerial, isDateFormat, foldText } from "./numfmt";
 import { CellEditor } from "./celledit";
-import { dataBlock, looksLikeHeader, applyFilters, filterState, clearFilterState, showFilterPopup, displayOf, columnFiltered, FormulaRowTest } from "./filter";
-import { shiftFormula } from "./formula/tokens";
+import { dataBlock, looksLikeHeader, applyFilters, filterState, setFilterState, mapFilterState, clearFilterState, filterBottom, showFilterPopup, displayOf, columnFiltered, FormulaRowTest } from "./filter";
+import { shiftFormula, LineMap, insertLines, deleteLines, moveLines } from "./formula/tokens";
 import { printDialog, printSheet } from "./print";
 import { pivotDialog, computePivot, pivotDefs, PivotDef } from "./pivot";
 import { setDarkMode } from "../docx/props";
@@ -28,7 +31,8 @@ import { installNativeMenu, refreshNativeMenu, MenuSpec } from "../native-menu";
 import * as F from "../files";
 
 type Kind = "xlsx" | "csv" | "new";
-const SHEET_EXT = ["xlsx", "xlsm", "xltx", "csv", "tsv"];
+const SHEET_EXT = ["xlsx", "xlsm", "xltx", "xltm", "csv", "tsv"];
+const TEXT_EXT = ["csv", "tsv", "txt"];
 const isMac = /Mac|iPhone|iPad/.test(navigator.platform);
 const MOD = isMac ? "⌘" : "Ctrl";
 
@@ -43,6 +47,8 @@ const app = {
   path: null as string | null,
   kind: "new" as Kind,
   dirty: false,
+  /** Counts edits, so that one made while a save is still being written keeps the document unsaved. */
+  rev: 0,
   zoom: 1,
   theme: "light" as "light" | "dark",
   settings: {} as F.Settings,
@@ -83,6 +89,7 @@ function updateTitle() {
   F.setWindowTitle(t);
 }
 function setDirty(d: boolean) {
+  if (d) app.rev++;
   if (app.dirty === d) return;
   app.dirty = d;
   updateTitle();
@@ -126,10 +133,10 @@ function buildWorkspace() {
 
 function goToRef(text: string) {
   if (!text) return;
-  let ref = parseRef(text.toUpperCase().replace(/İ/g, "I") === text.toUpperCase() ? text : text);
+  let ref = parseRef(text) || parseRef(text.replace(/[ıİ]/g, "I"));   // the I column, typed on a Turkish keyboard
   if (!ref) {
     const dn = wb().definedNames.find((d) => d.name.toLowerCase() === text.toLowerCase());
-    if (dn) ref = parseRef(dn.ref.replace(/\$/g, ""));
+    if (dn) ref = parseRef(dn.ref);
   }
   if (!ref) { flash("Not a valid reference: " + text); return; }
   if (ref.sheet) {
@@ -149,6 +156,7 @@ function installWorkbook(wbk: Workbook, path: string | null, kind: Kind) {
   app.wb = wbk; app.path = path; app.kind = kind;
   app.styles = new StyleResolver(wbk);
   app.engine = new Engine(wbk);
+  if (app.engine.needsCalcOnOpen()) app.engine.recalcAll();
   app.history.clear();
   app.recoveryId = null;
   app.tabStartCol = null;
@@ -175,12 +183,13 @@ function installWorkbook(wbk: Workbook, path: string | null, kind: Kind) {
 
 function untouched(): boolean { return !app.dirty && app.kind === "new" && !app.path; }
 
-async function openPath(path: string) {
+/** Open a file in this window. False when it did not get here: opened elsewhere, or could not be read. */
+async function openPath(path: string): Promise<boolean> {
   const ext = F.extname(path);
   if (!SHEET_EXT.includes(ext) && ext !== "txt") {
     // Word / Markdown files belong to the Words editor.
     if (untouched()) { location.search = "?file=" + encodeURIComponent(path); } else F.openInNewWindow(path);
-    return;
+    return false;
   }
   const t0 = performance.now();
   try {
@@ -188,7 +197,7 @@ async function openPath(path: string) {
     const t1 = performance.now();
     let w: Workbook;
     let kind: Kind;
-    if (ext === "csv" || ext === "tsv" || ext === "txt") { w = csvToWorkbook(bytes, F.basename(path)); kind = "csv"; }
+    if (TEXT_EXT.includes(ext)) { w = csvToWorkbook(bytes, F.basename(path)); kind = "csv"; }
     else { w = loadXlsx(bytes, path); kind = "xlsx"; }
     w.path = path;
     const t2 = performance.now();
@@ -197,9 +206,11 @@ async function openPath(path: string) {
     addRecent(path);
     flash(`Opened in ${Math.round(t3 - t0)} ms (read ${Math.round(t1 - t0)}, parse ${Math.round(t2 - t1)}, show ${Math.round(t3 - t2)})`);
     if (F.isTauri) offerRecoveryFor(path);
+    return true;
   } catch (e) {
     console.error(e);
     await F.showMessage("Could not open the file.\n\n" + (e as Error).message, "OfficeMini", "error");
+    return false;
   }
 }
 
@@ -246,38 +257,51 @@ async function saveAs(): Promise<boolean> {
   const defaultName = app.path ? F.basename(app.path) : isCsv ? "Untitled.csv" : "Untitled.xlsx";
   const filters = isCsv
     ? [{ name: "CSV", extensions: ["csv"] }, { name: "Excel Workbook", extensions: ["xlsx"] }]
-    : [{ name: "Excel Workbook", extensions: ["xlsx"] }, { name: "CSV (current sheet)", extensions: ["csv"] }];
+    : [{ name: "Excel Workbook", extensions: ["xlsx"] }, { name: "Excel Workbook with macros", extensions: ["xlsm"] }, { name: "CSV (current sheet)", extensions: ["csv"] }];
   const target = await F.saveDialog(app.path ? app.path : defaultName, filters);
   if (!target) return false;
   const ok = await writeTo(target);
-  if (ok) { app.path = target; app.kind = F.extname(target) === "csv" ? "csv" : "xlsx"; wb().path = target; updateTitle(); addRecent(target); }
+  if (ok) {
+    app.path = target; wb().path = target;
+    app.kind = wb().kind = TEXT_EXT.includes(F.extname(target)) ? "csv" : "xlsx";
+    updateTitle(); addRecent(target);
+  }
   return ok;
 }
 
-function csvText(): string {
-  const s = sheet();
-  const opts = wb().csvOptions;
-  const delim = opts?.delimiter || (locale().decimal === "," ? ";" : ",");
-  return sheetToCsv(s, delim, (r, c) => { const cell = s.cells.get(key(r, c)); if (!cell) return ""; if (typeof cell.v === "string") return cell.v; return displayOf(cell, styles()); });
+function csvText(ext = "csv"): string {
+  const s = sheet(), opts = wb().csvOptions;
+  const delim = opts?.delimiter || (ext === "tsv" ? "\t" : locale().decimal === "," ? ";" : ",");
+  return sheetToCsv(s, delim, (r, c) => csvCellText(s.cells.get(key(r, c)), styles()), opts);
 }
 
+/** File and sheet the "only this sheet" question was last answered for. */
+let oneSheetOk = "";
 async function writeTo(path: string): Promise<boolean> {
   if (app.editor?.active) app.editor.finish(null, true);
+  const ext = F.extname(path);
+  const w = wb();
+  if (TEXT_EXT.includes(ext) && w.sheets.length > 1 && oneSheetOk !== path + "|" + sheet().name) {
+    if (!(await F.askYesNo(`A ${ext.toUpperCase()} file holds one sheet. Only "${sheet().name}" will be saved, without the other ${w.sheets.length - 1}. Save it anyway?`))) return false;
+    oneSheetOk = path + "|" + sheet().name;
+  }
   const t0 = performance.now();
   try {
-    const ext = F.extname(path);
-    if (ext === "csv" || ext === "tsv" || ext === "txt") {
-      const text = csvText();
-      const opts = wb().csvOptions;
-      await F.writeFile(path, encodeCsv(text, opts?.encoding || "utf-8", opts ? opts.bom : true));
+    let note = "";
+    let bytes: Uint8Array;
+    if (TEXT_EXT.includes(ext)) {
+      const opts = w.csvOptions;
+      bytes = encodeCsv(csvText(ext), opts?.encoding || "utf-8", opts ? opts.bom : true);
+      if (opts?.encoding === "windows-1254" && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) { opts.encoding = "utf-8"; opts.bom = true; note = " as UTF-8 (it has characters the old encoding lacks)"; }
     } else {
-      wb().pkg.materialize();
-      const bytes = writeXlsx(wb());
-      await F.writeFile(path, bytes);
+      w.pkg.materialize();
+      if ((ext === "xlsx" || ext === "xltx") && Array.from(w.pkg.parts.keys()).some((n) => /vbaProject\.bin$/i.test(n))) note = " without its macros (.xlsm keeps them)";
+      bytes = writeXlsx(w, ext);
     }
-    setDirty(false);
-    clearRecovery();
-    flash(`Saved in ${Math.round(performance.now() - t0)} ms`);
+    const rev = app.rev;
+    await F.writeFile(path, bytes);
+    if (app.rev === rev) { setDirty(false); clearRecovery(); }   // edits made meanwhile are not in the file yet
+    flash(`Saved in ${Math.round(performance.now() - t0)} ms${note}`);
     return true;
   } catch (e) {
     console.error(e);
@@ -323,7 +347,7 @@ function addRecent(path: string) {
 // ---------------------------------------------------------------------------
 // Recovery (autosave copies) and welcome screen
 
-interface RecoveryEntry { id: string; path: string | null; name: string; file: string; savedAt: number; kind: string; }
+interface RecoveryEntry { id: string; path: string | null; name: string; file: string; savedAt: number; kind: string; csv?: CsvOptions; }
 
 function recoveryIdFor(path: string | null): string {
   if (!path) return "untitled-" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
@@ -340,7 +364,7 @@ async function writeRecoveryCopy(): Promise<void> {
   const kind = app.kind === "csv" ? "csv" : "xlsx";
   const bytes = kind === "csv" ? new TextEncoder().encode(csvText()) : (wb().pkg.materialize(), writeXlsx(wb()));
   await F.writeFile(F.joinPath(dir, app.recoveryId + "." + kind), bytes);
-  await F.writeFile(F.joinPath(dir, app.recoveryId + ".json"), new TextEncoder().encode(JSON.stringify({ path: app.path, name: docName(), savedAt: Date.now(), kind })));
+  await F.writeFile(F.joinPath(dir, app.recoveryId + ".json"), new TextEncoder().encode(JSON.stringify({ path: app.path, name: docName(), savedAt: Date.now(), kind, csv: kind === "csv" ? wb().csvOptions : undefined })));
 }
 
 async function autosaveTick() {
@@ -381,19 +405,21 @@ async function findRecoveries(): Promise<RecoveryEntry[]> {
         const mt = await F.fileMtime(meta.path);
         if (mt !== null && mt * 1000 >= meta.savedAt - 1500) { await discardRecovery({ id, path: meta.path, name: "", file: data.path, savedAt: 0, kind: meta.kind }); continue; }
       }
-      out.push({ id, path: meta.path || null, name: meta.name || data.name, file: data.path, savedAt: meta.savedAt || f.mtime * 1000, kind: meta.kind });
+      out.push({ id, path: meta.path || null, name: meta.name || data.name, file: data.path, savedAt: meta.savedAt || f.mtime * 1000, kind: meta.kind, csv: meta.csv });
     } catch { /* ignore */ }
   }
   return out.sort((a, b) => b.savedAt - a.savedAt);
 }
 
 async function openRecovered(r: RecoveryEntry) {
-  await openPath(r.file);
+  // if the copy cannot be read, what is open now must not take over the original's name: the next save would replace it
+  if (!(await openPath(r.file))) return;
   app.path = r.path;
-  app.kind = r.path ? (F.extname(r.path) === "csv" ? "csv" : "xlsx") : "new";
-  if (app.wb) app.wb.path = r.path;
+  app.kind = r.path || r.kind === "csv" ? (r.kind as Kind) : "new";
+  wb().path = r.path;
+  if (r.csv) wb().csvOptions = r.csv;   // the copy is always UTF-8; the file it goes back to may not be
   app.recoveryId = r.id;
-  if (r.path) { app.settings.recent = (app.settings.recent || []).filter((p) => p !== r.file); F.saveSettings(app.settings); }
+  app.settings.recent = (app.settings.recent || []).filter((p) => p !== r.file); F.saveSettings(app.settings);
   setDirty(true);
   updateTitle();
   flash("Recovered copy opened - save to keep it");
@@ -511,9 +537,11 @@ function scrollSpeed(): number {
 // ---------------------------------------------------------------------------
 // Grid events, selection helpers
 
-function selSnapshot(): SelSnapshot { const s = grid().selection; return { sheet: grid().sheetIdx(), ranges: s.ranges.map((r) => ({ ...r })), active: { ...s.active } }; }
+function selSnapshot(): SelSnapshot { const s = grid().selection; return { sheet: sheet(), ranges: s.ranges.map((r) => ({ ...r })), active: { ...s.active } }; }
 function restoreSel(s: SelSnapshot) {
-  if (s.sheet !== grid().sheetIdx() && s.sheet < wb().sheets.length) switchSheet(s.sheet);
+  const i = wb().sheets.indexOf(s.sheet);
+  if (i < 0) return;
+  if (i !== grid().sheetIdx()) switchSheet(i);
   grid().setRanges(s.ranges.map((r) => ({ ...r })), { ...s.active });
   grid().ensureVisible(s.active.r, s.active.c);
 }
@@ -526,12 +554,16 @@ function isWholeRows(rg: Range) { return rg.c1 === 0 && rg.c2 >= MAXC - 1; }
 function rawSel(): Range { const s = grid().selection; return s.ranges[s.ranges.length - 1]; }
 
 const gridEvents: GridEvents = {
-  onSelect() { if (!app.grid) return; if (!app.editor?.active) updateFbar(); updateNameBox(); updateStatus(); updateToolbarState(); if (app.findbar?.visible) app.findbar.refresh(); },
+  onSelect() { if (!app.grid) return; if (!app.editor?.active) updateFbar(); updateNameBox(); updateStatus(); updateToolbarState(); if (app.findbar?.visible) app.findbar.moved(); },
   onEdit(seed) { beginEdit(seed, seed !== null); },
   onContextMenu(e, hit) { showContextMenu(e, hit); },
-  onColResize(c, w, all) { structural("Resize column", () => { for (const cc of all) setColWidth(sheet(), cc, pxToChars(w)); }); void c; },
-  onRowResize(r, h, all) { structural("Resize row", () => { for (const rr of all) setRowHeight(sheet(), rr, Math.round((h * 72) / 96 * 100) / 100); }); void r; },
-  onAutoFit(kind, index) { autoFit(kind, [index]); },
+  onColResize(c, w, all) { layout("Resize column", () => { for (const cc of all) setColWidth(sheet(), cc, pxToChars(w)); }); void c; },
+  onRowResize(r, h, all) { layout("Resize row", () => { for (const rr of all) setRowHeight(sheet(), rr, Math.round((h * 72) / 96 * 100) / 100); }); void r; },
+  onAutoFit(kind, index) {
+    // double-clicking the edge of one of several selected headers fits all of them
+    const heads = grid().selection.ranges.some((rg) => (kind === "col" ? isWholeCols(rg) && index >= rg.c1 && index <= rg.c2 : isWholeRows(rg) && index >= rg.r1 && index <= rg.r2));
+    autoFit(kind, heads ? pickedLines(kind) : [index]);
+  },
   onFill(src, dst) { const ch = fillChanges(wb(), sheet(), src, dst); applyChanges(ch, "Fill"); grid().setRanges([{ r1: Math.min(src.r1, dst.r1), c1: Math.min(src.c1, dst.c1), r2: Math.max(src.r2, dst.r2), c2: Math.max(src.c2, dst.c2) }], { ...grid().selection.active }); },
   onLink(hl) { openLink(hl); },
   onFilterButton(c, r, x, y) { filterPopup(c, r, x, y); },
@@ -541,9 +573,9 @@ const gridEvents: GridEvents = {
 
 /** Drag a column/row header to reorder it (insert, sliding the others over). */
 function moveHeader(axis: "row" | "col", from1: number, from2: number, before: number) {
-  clearFilterState(sheet());   // the filter's columns/rows are about to be renumbered
-  structural(axis === "col" ? "Move column" : "Move row", () => moveColsRows(wb(), grid().sheetIdx(), axis, from1, from2, before), true);
   const a = Math.min(from1, from2), b = Math.max(from1, from2), n = b - a + 1;
+  if (before >= a && before <= b + 1) return;   // put back where it was
+  structural(axis === "col" ? "Move column" : "Move row", () => moveColsRows(wb(), grid().sheetIdx(), axis, a, b, before), true, axis === "col" ? moveLines(a, b, before) : undefined);
   const start = before <= a ? before : before - n;
   if (axis === "col") grid().selectCols(start, start + n - 1); else grid().selectRows(start, start + n - 1);
 }
@@ -637,9 +669,10 @@ const editorHost = {
     const pos = ed.pos!;
     if (app.editSheet >= 0 && app.editSheet !== grid().sheetIdx()) switchSheet(app.editSheet);
     const s = sheet();
-    const cell = inputCell(wb(), s, pos.r, pos.c, text);
     const old = s.cells.get(key(pos.r, pos.c)) || null;
-    const same = (!old && !cell) || (!!old && !!cell && old.s === cell.s && old.f === cell.f && (old.f !== undefined || old.v === cell.v));
+    const untouchedText = text === ed.initial;   // opened and left as it was: a phone number kept as text stays text
+    const cell = untouchedText ? old : inputCell(wb(), s, pos.r, pos.c, text);
+    const same = untouchedText || (!old && !cell) || (!!old && !!cell && old.s === cell.s && old.f === cell.f && (old.f !== undefined || old.v === cell.v));
     if (!same) applyChanges([{ r: pos.r, c: pos.c, cell }], "Edit " + cellRef(pos.r, pos.c));
     focusGrid();
     if (move) {
@@ -687,9 +720,16 @@ function afterModel() {
   if (app.findbar?.visible) app.findbar.refresh();
 }
 
-function structural(label: string, mutate: () => void, othersToo = false) {
-  const before = selSnapshot();
-  const e = structuralEntry(wb(), grid().sheetIdx(), label, mutate, othersToo);
+/**
+ * A change that moves cells around on the sheet. `refs`: it goes through insertDelete, deleteRuns or
+ * moveColsRows, so references everywhere follow. `cols`: how the columns moved, for the filter.
+ */
+function structural(label: string, mutate: () => void, refs = false, cols?: LineMap) {
+  const before = selSnapshot(), s = sheet();
+  const entry = structuralEntry(wb(), grid().sheetIdx(), label, mutate, refs);
+  const old = filterState(s), now = cols ? mapFilterState(old, cols) : old;
+  setFilterState(s, now);
+  const e: Entry = { label, undo() { entry.undo(); setFilterState(s, old); }, redo() { entry.redo(); setFilterState(s, now); } };
   e.refilter = true;   // undo / redo move the rows back, so they re-filter too
   pushEntry(e, before);
   styles().invalidate();
@@ -698,6 +738,16 @@ function structural(label: string, mutate: () => void, othersToo = false) {
   // deliberately do not do this: see reapplyFilter().
   reapplyFilter();
   afterModel();
+}
+
+/** A change of widths, heights, panes or what is hidden: no cell changes. */
+function layout(label: string, mutate: () => void) {
+  const before = selSnapshot();
+  pushEntry(layoutEntry(sheet(), label, mutate), before);
+  grid().invalidate();
+  setDirty(true);
+  updateStatus();
+  updateToolbarState();
 }
 
 function undo() {
@@ -722,7 +772,7 @@ function redo() {
 }
 
 function activeCell(): Cell | undefined { const { r, c } = grid().selection.active; return sheet().cells.get(key(r, c)); }
-function activeStyle() { const cell = activeCell(); return styles().get(cell ? cell.s : (sheet().rows.get(grid().selection.active.r)?.style ?? 0)); }
+function activeStyle() { const cell = activeCell(); const { r, c } = grid().selection.active; return styles().get(cell ? cell.s : emptyStyle(sheet(), r, c)); }
 
 /**
  * Choosing a number format re-types the values under it, which is what people mean by it:
@@ -826,7 +876,7 @@ function applyBorders(kind: "all" | "outer" | "inner" | "top" | "bottom" | "left
         case "none": b.top = null; b.bottom = null; b.left = null; b.right = null; break;
       }
       if (!Object.keys(b).length) continue;
-      const s = xfWith(st, cell ? cell.s : 0, p);
+      const s = xfWith(st, cell ? cell.s : emptyStyle(sheet(), r, c), p);
       if (cell) { if (cell.s !== s) changes.push({ r, c, cell: { ...cell, s } }); }
       else if (kind !== "none") changes.push({ r, c, cell: { v: null, s } });
     }
@@ -837,11 +887,10 @@ function applyBorders(kind: "all" | "outer" | "inner" | "top" | "bottom" | "left
 
 function insertDateTime(time: boolean) {
   const { r, c } = grid().selection.active;
-  const v = time ? nowSerial() - todaySerial() : todaySerial();
-  const cell = sheet().cells.get(key(r, c));
-  const cs = styles().get(cell ? cell.s : 0);
-  const fmt = time ? "hh:mm" : dateCode();
-  const s = isDateFormat(cs.numFmt) ? (cell ? cell.s : 0) : xfWith(wb().styles, cell ? cell.s : 0, { numFmt: fmt });
+  const d1904 = wb().date1904;
+  const v = time ? nowSerial(d1904) - todaySerial(d1904) : todaySerial(d1904);
+  const base = activeCell()?.s ?? emptyStyle(sheet(), r, c);
+  const s = isDateFormat(styles().get(base).numFmt) ? base : xfWith(wb().styles, base, { numFmt: time ? "hh:mm" : dateCode() });
   styles().invalidate();
   applyChanges([{ r, c, cell: { v, s } }], time ? "Insert time" : "Insert date");
 }
@@ -965,31 +1014,34 @@ function doPaste(html: string | null, text: string, mode: PasteMode) {
     const res = pasteInternal(wb(), sheet(), bounded, mode);
     const before = selSnapshot();
     const entries: Entry[] = [];
-    if (res.cutSource && !(mode === "formats")) {
-      const srcSheet = wb().sheets.find((s) => s.name.toLowerCase() === res.cutSource!.sheet.toLowerCase());
-      if (srcSheet) {
-        const rg = res.cutSource.range;
-        const clear: CellChange[] = [];
-        for (let r = rg.r1; r <= rg.r2; r++) for (let c = rg.c1; c <= rg.c2; c++) {
-          if (srcSheet === sheet() && inRange(res.resultRange, r, c)) continue; // overwritten by the paste anyway
-          if (srcSheet.cells.has(key(r, c))) clear.push({ r, c, cell: null });
-        }
-        if (clear.length) entries.push(cellsEntry(srcSheet, clear, "Cut"));
+    const cut = mode === "formats" ? null : res.cutSource;
+    const from = cut && wb().sheets.includes(cut.sheet) ? cut.sheet : null;
+    if (cut && from) {
+      const rg = cut.range;
+      const clear: CellChange[] = [];
+      for (let r = rg.r1; r <= rg.r2; r++) for (let c = rg.c1; c <= rg.c2; c++) {
+        if (from === sheet() && inRange(res.resultRange, r, c)) continue; // overwritten by the paste anyway
+        if (from.cells.has(key(r, c))) clear.push({ r, c, cell: null });
       }
+      if (clear.length) entries.push(cellsEntry(from, clear, "Cut"));
+    }
+    entries.push(cellsEntry(sheet(), res.changes, "Paste"));
+    if (cut) {
+      if (from && mode === "all") entries.push(...movedRefs(from, cut.range, sheet(), res.resultRange));
       clearInternalClip();
       grid().clipRange = null;
     }
-    entries.push(cellsEntry(sheet(), res.changes, "Paste"));
-    const combined: Entry = { label: "Paste", undo() { for (const e of [...entries].reverse()) e.undo(); }, redo() { for (const e of entries) e.redo(); } };
-    pushEntry(combined, before);
+    pushEntry(combine("Paste", entries), before);
     styles().invalidate();
     afterModel();
     grid().setRanges([res.resultRange], { r: res.resultRange.r1, c: res.resultRange.c1 });
     return;
   }
   if (!text && !html) return;
-  const rows = parseExternal(html, text);
+  if (mode === "formats") { flash("Only formats copied in this window can be pasted"); return; }
+  let rows = parseExternal(html, text);
   if (!rows.length) return;
+  if (mode === "transpose") rows = Array.from({ length: Math.max(...rows.map((r) => r.length)) }, (_, c) => rows.map((r) => r[c] ?? ""));
   const single = rows.length === 1 && rows[0].length === 1;
   // cells copied in another OfficeMini window bring their formulas along ("values only" leaves them out)
   const formulas = mode === "all" || mode === "formulas" ? parseFormulas(html) : null;
@@ -997,6 +1049,24 @@ function doPaste(html: string | null, text: string, mode: PasteMode) {
   styles().invalidate();
   applyChanges(res.changes, "Paste");
   grid().setRanges([res.resultRange], { r: res.resultRange.r1, c: res.resultRange.c1 });
+}
+
+/** After a block of cells moved: the formulas, names and links that pointed at it follow. */
+function movedRefs(from: Sheet, src: Range, to: Sheet, dst: Range): Entry[] {
+  const dr = dst.r1 - src.r1, dc = dst.c1 - src.c1;
+  // something hidden in between: the cells did not land as one block, so no single distance is right
+  if (dst.r2 - dst.r1 !== src.r2 - src.r1 || dst.c2 - dst.c1 !== src.c2 - src.c1) return [];
+  const out: Entry[] = [];
+  const at = (h: Hyperlink, rg: Range) => { const p = parseRef(h.ref); return !!p && p.r1 >= rg.r1 && p.r2 <= rg.r2 && p.c1 >= rg.c1 && p.c2 <= rg.c2; };
+  const links = from.hyperlinks.filter((h) => at(h, src));
+  if (links.length) {
+    const moved = links.map((h) => { const p = parseRef(h.ref)!; return { ...h, rId: from === to ? h.rId : undefined, ref: rangeRef({ r1: p.r1 + dr, r2: p.r2 + dr, c1: p.c1 + dc, c2: p.c2 + dc }) }; });
+    if (from !== to) out.push(linksEntry(from, from.hyperlinks.filter((h) => !links.includes(h))));
+    out.push(linksEntry(to, [...to.hyperlinks.filter((h) => !links.includes(h) && !at(h, dst)), ...moved]));
+  }
+  const refs = moveCellRefs(wb(), from, src, to, dr, dc);
+  if (refs) out.push(refs);
+  return out;
 }
 
 function moveRange(src: Range, dst: Range, copy: boolean) {
@@ -1009,12 +1079,20 @@ function moveRange(src: Range, dst: Range, copy: boolean) {
   const dstRows = visibleRowsFrom(s, dst.r1, srcRows.length), dstCols = visibleColsFrom(s, dst.c1, srcCols.length);
   srcRows.forEach((r, i) => srcCols.forEach((c, j) => {
     const cell = s.cells.get(key(r, c)) || null;
-    if (dstRows[i] !== undefined && dstCols[j] !== undefined) moved.set(key(dstRows[i], dstCols[j]), cell ? { ...cell } : null);
+    if (dstRows[i] !== undefined && dstCols[j] !== undefined) {
+      const out = cell && { ...cell };
+      if (out) { delete out.sh; delete out.arr; delete out.rawF; if (copy && out.f) out.f = shiftFormula(out.f, dstRows[i] - r, dstCols[j] - c); }
+      moved.set(key(dstRows[i], dstCols[j]), out);
+    }
     if (!copy && cell) changes.push({ r, c, cell: null });
   }));
   for (const [k, cell] of moved) { const r = rowOf(k), c = colOf(k); if (r >= MAXR || c >= MAXC) continue; changes.push({ r, c, cell }); }
-  applyChanges(changes, copy ? "Copy cells" : "Move cells");
+  const before = selSnapshot();
+  const entries = [cellsEntry(s, changes, "Move cells")];
   const landed: Range = { r1: dstRows[0] ?? dst.r1, c1: dstCols[0] ?? dst.c1, r2: dstRows[dstRows.length - 1] ?? dst.r2, c2: dstCols[dstCols.length - 1] ?? dst.c2 };
+  if (!copy) entries.push(...movedRefs(s, src, s, landed));
+  pushEntry(combine(copy ? "Copy cells" : "Move cells", entries), before);
+  afterModel();
   grid().setRanges([landed], { r: landed.r1, c: landed.c1 });
 }
 
@@ -1051,48 +1129,66 @@ function selectedCols(): [number, number] { const rg = rawSel(); return [rg.c1, 
 function rowCount(r1: number, r2: number): number { return Math.max(1, hidesRows(sheet()) ? visibleRows(sheet(), r1, r2).length : r2 - r1 + 1); }
 function colCount(c1: number, c2: number): number { return Math.max(1, visibleCols(sheet(), c1, c2).length); }
 
-function insertRows(at: number, count: number) { structural(`Insert ${count} row${count > 1 ? "s" : ""}`, () => insertDelete(wb(), grid().sheetIdx(), "row", at, count), true); grid().selectRows(at, at + count - 1); }
-function insertCols(at: number, count: number) { clearFilterState(sheet()); structural(`Insert ${count} column${count > 1 ? "s" : ""}`, () => insertDelete(wb(), grid().sheetIdx(), "col", at, count), true); grid().selectCols(at, at + count - 1); }
 /**
- * Deleting rows r1..r2 deletes the ones that can be seen. Rows in between that are filtered out
- * or hidden were never part of what was selected, and deleting them would lose data nobody
- * looked at. The runs are worked out first and removed bottom-up, so each one still sits where
- * it was found.
+ * The rows (or columns) a command on the headers acts on: those of every selected range that can be
+ * seen. With whole columns selected, "the row" is just the first one, and the other way around.
  */
-function deleteRows(r1: number, r2: number) {
-  const runs = runsOf(visibleRows(sheet(), r1, r2));
-  if (!runs.length) { flash("Nothing visible to delete"); return; }
-  const n = runs.reduce((a, [x, y]) => a + (y - x + 1), 0);
-  structural(`Delete row${n > 1 ? "s" : ""}`, () => { for (const [a, b] of [...runs].reverse()) insertDelete(wb(), grid().sheetIdx(), "row", a, -(b - a + 1)); }, true);
-  const at = grid().nearestVisible(runs[0][0], grid().selection.active.c);
-  grid().setActive(at.r, at.c);
+function pickedLines(axis: "row" | "col"): number[] {
+  const s = sheet(), out = new Set<number>();
+  for (const all of grid().selection.ranges) {
+    const cols = isWholeCols(all), rows = isWholeRows(all), rg = boundRange(s, all);
+    if (axis === "row") for (const r of visibleRows(s, rg.r1, cols && !rows ? rg.r1 : rg.r2)) out.add(r);
+    else for (const c of visibleCols(s, rg.c1, rows && !cols ? rg.c1 : rg.c2)) out.add(c);
+  }
+  return Array.from(out).sort((a, b) => a - b);
 }
-function deleteCols(c1: number, c2: number) {
-  const runs = runsOf(visibleCols(sheet(), c1, c2));
+/** "row 5", "rows 3–7", "4 rows": how a menu names them. */
+function linesLabel(axis: "row" | "col", lines: number[]): string {
+  const name = (i: number) => (axis === "row" ? String(i + 1) : colName(i)), word = axis === "row" ? "row" : "column";
+  if (lines.length === 1) return `${word} ${name(lines[0])}`;
+  return runsOf(lines).length === 1 ? `${word}s ${name(lines[0])}–${name(lines[lines.length - 1])}` : `${lines.length} ${word}s`;
+}
+
+function insertLinesAt(axis: "row" | "col", at: number, count: number) {
+  const s = sheet(), row = axis === "row";
+  if ((row ? s.maxRow : s.maxCol) >= at && (row ? s.maxRow : s.maxCol) + count >= (row ? MAXR : MAXC)) { flash("There is no room: this would push data off the end of the sheet"); return; }
+  const word = row ? "row" : "column";
+  structural(`Insert ${count} ${word}${count > 1 ? "s" : ""}`, () => insertDelete(wb(), grid().sheetIdx(), axis, at, count), true, row ? undefined : insertLines(at, count));
+  if (row) grid().selectRows(at, at + count - 1); else grid().selectCols(at, at + count - 1);
+}
+function insertRows(at: number, count: number) { insertLinesAt("row", at, count); }
+function insertCols(at: number, count: number) { insertLinesAt("col", at, count); }
+/**
+ * Delete rows or columns. Only the ones that can be seen are ever passed in: rows in between that
+ * are filtered out or hidden were never part of what was selected, and deleting them would lose data
+ * nobody looked at.
+ */
+function deletePicked(axis: "row" | "col", lines = pickedLines(axis)) {
+  const runs = runsOf(lines);
   if (!runs.length) { flash("Nothing visible to delete"); return; }
-  const n = runs.reduce((a, [x, y]) => a + (y - x + 1), 0);
-  clearFilterState(sheet());
-  structural(`Delete column${n > 1 ? "s" : ""}`, () => { for (const [a, b] of [...runs].reverse()) insertDelete(wb(), grid().sheetIdx(), "col", a, -(b - a + 1)); }, true);
-  const at = grid().nearestVisible(grid().selection.active.r, runs[0][0]);
+  const active = grid().selection.active;
+  structural(`Delete ${axis === "row" ? "row" : "column"}${lines.length > 1 ? "s" : ""}`, () => deleteRuns(wb(), grid().sheetIdx(), axis, runs), true, axis === "col" ? deleteLines(runs) : undefined);
+  const at = axis === "row" ? grid().nearestVisible(runs[0][0], active.c) : grid().nearestVisible(active.r, runs[0][0]);
   grid().setActive(at.r, at.c);
 }
 
-function hideRowsCols(kind: "row" | "col", hidden: boolean, a?: number, b?: number) {
-  const [x1, x2] = kind === "row" ? (a !== undefined ? [a, b ?? a] : selectedRows()) : (a !== undefined ? [a, b ?? a] : selectedCols());
-  structural(hidden ? `Hide ${kind}s` : `Unhide ${kind}s`, () => {
-    for (let i = x1; i <= x2; i++) { if (kind === "row") setRowHeight(sheet(), i, undefined, hidden); else setColWidth(sheet(), i, undefined, hidden); }
-  });
+function hidePicked(kind: "row" | "col") {
+  const lines = pickedLines(kind);
+  layout(`Hide ${kind === "row" ? "row" : "column"}s`, () => { for (const i of lines) { if (kind === "row") setRowHeight(sheet(), i, undefined, true); else setColWidth(sheet(), i, undefined, true); } });
+  afterModel();   // SUBTOTAL(109) leaves hidden rows out
 }
 function unhideAll(kind: "row" | "col") {
-  structural(`Unhide all ${kind}s`, () => {
-    if (kind === "row") { for (const [r, info] of sheet().rows) if (info.hidden) sheet().rows.set(r, { ...info, hidden: false }); }
+  layout(`Unhide all ${kind === "row" ? "row" : "column"}s`, () => {
+    if (kind === "row") unhideRows(sheet(), 0, MAXR);
     else sheet().cols = sheet().cols.map((c) => ({ ...c, hidden: false }));
     sheet().dirty = true;
   });
+  afterModel();
 }
+function unhideRows(s: Sheet, r1: number, r2: number) { for (const [r, info] of s.rows) if (info.hidden && r >= r1 && r <= r2) s.rows.set(r, { ...info, hidden: false }); }
 
 function autoFit(kind: "col" | "row", indices: number[]) {
-  structural(kind === "col" ? "Autofit column" : "Autofit row", () => {
+  layout(kind === "col" ? "Autofit column" : "Autofit row", () => {
     for (const i of indices) {
       if (kind === "col") { const px = grid().measureColumn(i); if (px > 0) setColWidth(sheet(), i, pxToChars(Math.min(1200, px + 6))); }
       else { const px = grid().measureRow(i); if (px > 0) setRowHeight(sheet(), i, Math.round((px * 72) / 96 * 100) / 100); }
@@ -1101,22 +1197,18 @@ function autoFit(kind: "col" | "row", indices: number[]) {
 }
 
 async function columnWidthDialog() {
-  const [c1, c2] = selectedCols();
-  const cur = Math.round(charsToPx(colWidthChars(sheet(), c1)));
-  const v = await promptDialog("Column width", `Width in pixels for column${c2 > c1 ? "s" : ""} ${colName(c1)}${c2 > c1 ? "–" + colName(c2) : ""}`, String(cur));
-  if (v === null) return;
-  const px = parseFloat(v);
-  if (!(px > 0)) return;
-  structural("Column width", () => { for (let c = c1; c <= c2; c++) setColWidth(sheet(), c, pxToChars(px)); });
+  const cols = pickedLines("col");
+  if (!cols.length) return;
+  const v = await promptDialog("Column width", `Width in pixels for ${linesLabel("col", cols)}`, String(Math.round(charsToPx(colWidthChars(sheet(), cols[0])))));
+  const px = parseFloat((v || "").replace(",", "."));
+  if (px > 0) layout("Column width", () => { for (const c of cols) setColWidth(sheet(), c, pxToChars(Math.min(px, 1790))); });   // Excel's limit: 255 characters
 }
 async function rowHeightDialog() {
-  const [r1, r2] = selectedRows();
-  const cur = Math.round(rowHeightPx(sheet(), r1));
-  const v = await promptDialog("Row height", `Height in pixels for row${r2 > r1 ? "s" : ""} ${r1 + 1}${r2 > r1 ? "–" + (r2 + 1) : ""}`, String(cur));
-  if (v === null) return;
-  const px = parseFloat(v);
-  if (!(px > 0)) return;
-  structural("Row height", () => { for (let r = r1; r <= r2; r++) setRowHeight(sheet(), r, Math.round((px * 72) / 96 * 100) / 100); });
+  const rows = pickedLines("row");
+  if (!rows.length) return;
+  const v = await promptDialog("Row height", `Height in pixels for ${linesLabel("row", rows)}`, String(Math.round(rowHeightPx(sheet(), rows[0]))));
+  const px = parseFloat((v || "").replace(",", "."));
+  if (px > 0) layout("Row height", () => { for (const r of rows) setRowHeight(sheet(), r, Math.min(409, Math.round((px * 72) / 96 * 100) / 100)); });
 }
 
 function toggleMerge() {
@@ -1129,35 +1221,44 @@ function toggleMerge() {
     structural("Unmerge cells", () => { s.merges = s.merges.filter((m) => !hits.includes(m)); s.dirty = true; });
     return;
   }
+  let lost = 0;
   structural("Merge cells", () => {
     s.merges = s.merges.filter((m) => m.r2 < rg.r1 || m.r1 > rg.r2 || m.c2 < rg.c1 || m.c1 > rg.c2);
     s.merges.push({ ...rg });
     // keep the top-left value only
-    for (let r = rg.r1; r <= rg.r2; r++) for (let c = rg.c1; c <= rg.c2; c++) { if (r === rg.r1 && c === rg.c1) continue; const k = key(r, c); const cell = s.cells.get(k); if (cell && (cell.v !== null || cell.f)) s.cells.set(k, { v: null, s: cell.s }); }
+    for (let r = rg.r1; r <= rg.r2; r++) for (let c = rg.c1; c <= rg.c2; c++) { if (r === rg.r1 && c === rg.c1) continue; const k = key(r, c); const cell = s.cells.get(k); if (cell && (cell.v !== null || cell.f)) { s.cells.set(k, { v: null, s: cell.s }); lost++; } }
+    s.formulaKeys = undefined;
     s.dirty = true;
   });
   grid().setRanges([rg], { r: rg.r1, c: rg.c1 });
+  if (lost) flash(`Merged: only the top-left value was kept (${MOD}+Z brings the others back)`);
 }
 
 function setFreeze(rows: number, cols: number) {
   const s = sheet();
-  s.freeze = rows || cols ? { rows, cols } : null;
-  s.autoFreeze = false;
-  s.dirty = true;
-  setDirty(true);
-  grid().invalidate();
-  updateToolbarState();
+  layout("Freeze", () => { s.freeze = rows || cols ? { rows, cols } : null; s.autoFreeze = false; s.dirty = true; });
   flash(rows || cols ? `Frozen: ${rows} row${rows === 1 ? "" : "s"}, ${cols} column${cols === 1 ? "" : "s"}` : "Panes unfrozen");
 }
 
 // ---------------------------------------------------------------------------
 // Sort / filter
 
+/** The rows and columns the filter covers, including rows added below since it was made. */
+function filterRange(s: Sheet): Range | null { return s.autoFilter ? boundRange(s, { ...s.autoFilter, r2: filterBottom(s, s.autoFilter) }) : null; }
+
+/** Does the range start with the header of its table? Not when the table goes on above it. */
+function hasHeaderRow(s: Sheet, rg: Range): boolean {
+  if (s.autoFilter && s.autoFilter.r1 === rg.r1 && rg.c1 <= s.autoFilter.c2 && rg.c2 >= s.autoFilter.c1) return true;
+  for (let c = rg.c1; rg.r1 > 0 && c <= rg.c2; c++) { const v = s.cells.get(key(rg.r1 - 1, c))?.v ?? null; if (v !== null && v !== "") return false; }
+  return looksLikeHeader(s, rg);
+}
+
 /** Range to sort/filter: the selection when it spans cells, else the data block around the active cell. */
 function tableRange(): Range {
   const rg = rawSel();
   const s = sheet();
-  if (s.autoFilter && inRange(s.autoFilter, grid().selection.active.r, grid().selection.active.c)) return boundRange(s, s.autoFilter);
+  const af = filterRange(s);
+  if (af && inRange(af, grid().selection.active.r, grid().selection.active.c)) return af;
   if (rg.r1 !== rg.r2 || rg.c1 !== rg.c2) return boundRange(s, rg);
   return dataBlock(s, rg.r1, rg.c1);
 }
@@ -1175,7 +1276,8 @@ function rowTableRange(): Range {
   const s = sheet();
   const a = grid().selection.active;
   const rg = rawSel();
-  if (s.autoFilter && inRange(s.autoFilter, a.r, a.c)) return boundRange(s, s.autoFilter);
+  const af = filterRange(s);
+  if (af && inRange(af, a.r, a.c)) return af;
   if (rg.r1 === rg.r2 && rg.c1 === rg.c2) return dataBlock(s, rg.r1, rg.c1);
   const sel = boundRange(s, rg);
   // Find the table from a filled cell of the selection (the active cell may sit past the data,
@@ -1201,12 +1303,27 @@ function selectionOnlyRange(): Range | null {
   return sel.c1 === wide.c1 && sel.c2 === wide.c2 ? null : sel;
 }
 
+/** Sort the rows of a range by one or more columns, most important first. Links go with their cells. */
+function sortRows(rg: Range, keys: { col: number; ascending: boolean }[], header: boolean): boolean {
+  const s = sheet();
+  if (hasMerges(s, { ...rg, r1: rg.r1 + (header ? 1 : 0) })) { flash("There are merged cells in this range: unmerge them before sorting"); return false; }
+  const before = selSnapshot();
+  const entries: Entry[] = [];
+  for (const k of [...keys].reverse()) {
+    const ch = sortChanges(s, rg, k.col, k.ascending, header);
+    if (!ch.length) continue;
+    const links = movedLinks(s, rg, sortOrder(s, rg, k.col, k.ascending, header));
+    if (links.some((l, i) => l !== s.hyperlinks[i])) entries.push(linksEntry(s, links));
+    entries.push(cellsEntry(s, ch, "Sort"));
+  }
+  if (!entries.length) { flash("Already sorted"); return false; }
+  pushEntry(combine("Sort", entries), before);
+  afterModel();
+  return true;
+}
 function sortBy(col: number, ascending: boolean, range?: Range, header?: boolean) {
   const rg = range || rowTableRange();
-  const hasHeader = header ?? (!!sheet().autoFilter && sheet().autoFilter!.r1 === rg.r1 || looksLikeHeader(sheet(), rg));
-  const ch = sortChanges(sheet(), rg, col, ascending, hasHeader);
-  if (!ch.length) { flash("Already sorted"); return; }
-  applyChanges(ch, ascending ? "Sort A → Z" : "Sort Z → A");
+  if (!sortRows(rg, [{ col, ascending }], header ?? hasHeaderRow(sheet(), rg))) return;
   grid().setRanges([rg], { r: rg.r1, c: col });
   flash(`Sorted ${rangeRefShort(rg)} by column ${colName(col)}`);
 }
@@ -1235,7 +1352,7 @@ async function sortDialog() {
   const narrow = selectionOnlyRange();
   let rg = wide;
   const headerCb = el("input", { type: "checkbox" });
-  headerCb.checked = looksLikeHeader(s, wide) || (!!s.autoFilter && s.autoFilter.r1 === wide.r1);
+  headerCb.checked = hasHeaderRow(s, wide);
   const what = el("p", { style: { color: "var(--ui-muted)", margin: "0 0 8px" } });
   const colSel = el("select", null);
   const col2 = el("select", null);
@@ -1265,16 +1382,9 @@ async function sortDialog() {
   showDialog("Sort range", body, [
     { label: "Cancel" },
     { label: "Sort", primary: true, action: () => {
-      const before = selSnapshot();
-      const entries: Entry[] = [];
       const c2 = parseInt(col2.value, 10);
-      if (c2 >= 0) { const ch = sortChanges(s, rg, c2, dir2.value === "asc", headerCb.checked); if (ch.length) entries.push(cellsEntry(s, ch, "Sort")); }
-      const ch = sortChanges(s, rg, parseInt(colSel.value, 10), dirSel.value === "asc", headerCb.checked);
-      if (ch.length) entries.push(cellsEntry(s, ch, "Sort"));
-      if (!entries.length) { flash("Already sorted"); return; }
-      pushEntry({ label: "Sort", undo() { for (const e of [...entries].reverse()) e.undo(); }, redo() { for (const e of entries) e.redo(); } }, before);
-      afterModel();
-      grid().setRanges([rg], { r: rg.r1, c: rg.c1 });
+      const keys = [{ col: parseInt(colSel.value, 10), ascending: dirSel.value === "asc" }, ...(c2 >= 0 ? [{ col: c2, ascending: dir2.value === "asc" }] : [])];
+      if (sortRows(rg, keys, headerCb.checked)) grid().setRanges([rg], { r: rg.r1, c: rg.c1 });
     } },
   ]);
 }
@@ -1313,26 +1423,32 @@ function toggleFilter() {
   const s = sheet();
   if (s.autoFilter) {
     clearFilterState(s);
-    s.autoFilter = null; s.dirty = true;
-    setDirty(true);
-    grid().invalidate();
+    layout("Remove filter", () => { releaseFileFilter(s); s.autoFilter = null; s.dirty = true; });
+    afterModel();
     flash("Filter removed");
   } else {
     const rg = tableRange();
     if (rg.r1 === rg.r2 && rg.c1 === rg.c2 && !s.cells.get(key(rg.r1, rg.c1))) { flash("Select the data to filter first"); return; }
-    s.autoFilter = { ...rg }; s.dirty = true;
-    setDirty(true);
-    grid().invalidate();
+    layout("Create filter", () => { s.autoFilter = { ...rg }; s.dirty = true; });
     flash("Filter added - click the ▾ in a header cell");
   }
-  updateToolbarState();
+}
+
+/** A file saved with an active filter has its rows hidden and its criteria in a part we only carry along: undo both. */
+function releaseFileFilter(s: Sheet) {
+  const af = filterRange(s);
+  if (!af || !s.rawBlocks.some((b) => b.name === "autoFilter" && b.xml.includes("filterColumn"))) return;
+  unhideRows(s, af.r1 + 1, af.r2);
+  s.rawBlocks = s.rawBlocks.filter((b) => b.name !== "autoFilter");
+  s.dirty = true;
 }
 
 function clearFilters() {
   const s = sheet();
   if (!s.autoFilter) return;
   clearFilterState(s);
-  grid().invalidate();
+  layout("Clear filter", () => releaseFileFilter(s));
+  afterModel();
   flash("Filters cleared");
 }
 
@@ -1340,7 +1456,7 @@ function filterPopup(c: number, r: number, x: number, y: number) {
   const s = sheet();
   if (!s.autoFilter) return;
   const header = displayOf(s.cells.get(key(r, c)), styles());
-  showFilterPopup({ sheet: s, col: c, styles: styles(), x, y, header, firstDataRow: s.autoFilter!.r1 + 1, test: formulaRowTest(), onApply: () => { grid().invalidate(); updateStatus(); const n = s.hiddenRowsByFilter.size; flash(n ? `${n} row${n === 1 ? "" : "s"} hidden by filter` : "Showing all rows"); }, onSort: (asc) => sortBy(c, asc, boundRange(s, s.autoFilter!), true) });
+  showFilterPopup({ sheet: s, col: c, styles: styles(), x, y, header, firstDataRow: s.autoFilter!.r1 + 1, test: formulaRowTest(), onApply: () => { grid().invalidate(); updateStatus(); const n = s.hiddenRowsByFilter.size; flash(n ? `${n} row${n === 1 ? "" : "s"} hidden by filter` : "Showing all rows"); }, onSort: (asc) => sortBy(c, asc, filterRange(s)!, true) });
 }
 
 /**
@@ -1357,7 +1473,7 @@ function removeDuplicatesDialog() {
   const narrow = selectionOnlyRange();
   const line = (input: HTMLElement, text: string | HTMLElement) => el("label", { style: { display: "flex", alignItems: "center", gap: "6px", color: "var(--ui-fg)", margin: "3px 0" } }, input, text);
   const headerCb = el("input", { type: "checkbox" });
-  headerCb.checked = looksLikeHeader(s, rg) || (!!s.autoFilter && s.autoFilter.r1 === rg.r1);
+  headerCb.checked = hasHeaderRow(s, rg);
   const name = (c: number) => { const t = headerCb.checked ? displayOf(s.cells.get(key(rg.r1, c)), styles()) : ""; return `${colName(c)}${t ? " - " + t : ""}`; };
   const list = el("div", { style: { maxHeight: "200px", overflow: "auto", border: "1px solid var(--ui-border)", borderRadius: "4px", padding: "2px 8px", margin: "4px 0 8px" } });
   const boxes: { c: number; cb: HTMLInputElement; text: HTMLElement }[] = [];
@@ -1398,6 +1514,9 @@ function removeDuplicatesDialog() {
 /** Rows of `rg` whose `compare` columns repeat an earlier row are removed; `move` columns close up. */
 function removeDuplicatesIn(rg: Range, hasHeader: boolean, compare: number[], move: number[], keepBlank: boolean) {
   const s = sheet();
+  if (hasMerges(s, { ...rg, r1: rg.r1 + (hasHeader ? 1 : 0) })) { flash("There are merged cells in this range: unmerge them first"); return; }
+  // Case does not count. Words follow Turkish (KIZ is kız, not kiz); addresses are the same in every language.
+  const fold = (v: string) => (/@|:\/\/|^www\./i.test(v) ? foldText(v) : v.toLocaleLowerCase("tr"));
   const seen = new Set<string>();
   const keep: number[] = [];
   let removed = 0;
@@ -1408,7 +1527,7 @@ function removeDuplicatesIn(rg: Range, hasHeader: boolean, compare: number[], mo
     const k = compare.map((c) => {
       const v = s.cells.get(key(r, c))?.v ?? null;
       if (v !== null && v !== "") blank = false;
-      return v === null ? "" : typeof v === "string" ? "s" + v.toLocaleLowerCase("tr") : typeof v + ":" + String(isError(v) ? v.e : v);
+      return v === null ? "" : typeof v === "string" ? "s" + fold(v) : typeof v + ":" + String(isError(v) ? v.e : v);
     }).join("\u0001");
     if (blank && keepBlank) { keep.push(r); continue; }
     if (seen.has(k)) { removed++; continue; }
@@ -1431,7 +1550,7 @@ function trimWhitespace() {
   const changes: CellChange[] = [];
   for (const rg of visibleSel()) for (let r = rg.r1; r <= rg.r2; r++) for (let c = rg.c1; c <= rg.c2; c++) {
     const cell = sheet().cells.get(key(r, c));
-    if (cell && typeof cell.v === "string" && !cell.f) { const t = cell.v.replace(/\s+/g, " ").trim(); if (t !== cell.v) changes.push({ r, c, cell: { ...cell, v: t } }); }
+    if (cell && typeof cell.v === "string" && !cell.f) { const t = cell.v.replace(/[^\S\n]+/g, " ").replace(/ ?\n ?/g, "\n").trim(); if (t !== cell.v) changes.push({ r, c, cell: { v: t, s: cell.s } }); }
   }
   applyChanges(changes, "Trim whitespace");
   flash(changes.length ? `${changes.length} cell${changes.length === 1 ? "" : "s"} trimmed` : "Nothing to trim");
@@ -1459,7 +1578,7 @@ function writePivot(def: PivotDef, target?: Sheet) {
   const boldXf = xfWith(st, 0, { font: { bold: true } });
   const fmtXf = new Map<string, number>();
   structural("Pivot table", () => {
-    out!.cells.clear();
+    out!.cells.clear(); out!.formulaKeys = undefined;
     for (const c of res.cells) {
       if (c.v === null && !c.bold) continue;
       let s = c.bold ? boldXf : 0;
@@ -1481,13 +1600,20 @@ function writePivot(def: PivotDef, target?: Sheet) {
 // ---------------------------------------------------------------------------
 // Links
 
-function openLink(hl: Hyperlink) {
-  if (hl.target) { F.openExternal(hl.target); return; }
+async function openLink(hl: Hyperlink) {
+  if (hl.target) {
+    try {
+      if (/^(?!file:)[a-z][a-z\d+.-]+:/i.test(hl.target)) { await F.openExternal(hl.target); return; }
+      // a link to another file, usually beside this one: documents open here, anything else (programs) does not
+      const file = decodeURIComponent(hl.target.replace(/^file:\/*(?=[a-z]:)/i, "").replace(/^file:\/\//i, "").replace(/#.*$/, ""));
+      const full = /^([a-z]:|[\\/])/i.test(file) ? file : app.path ? F.joinPath(F.dirname(app.path), file) : "";
+      if (F.isTauri && full && [...SHEET_EXT, "txt", "docx", "md", "markdown"].includes(F.extname(full)) && (await F.fileExists(full))) { F.openInNewWindow(full); return; }
+      flash("Cannot open " + hl.target);
+    } catch (e) { flash(String((e as Error)?.message || e)); }
+    return;
+  }
   if (hl.location) {
-    const ref = parseRef(hl.location.replace(/\$/g, ""));
-    if (ref) { goToRef(hl.location.replace(/\$/g, "")); return; }
-    const dn = wb().definedNames.find((d) => d.name === hl.location);
-    if (dn) goToRef(dn.ref.replace(/\$/g, ""));
+    goToRef(hl.location);
   }
 }
 
@@ -1499,24 +1625,30 @@ async function insertLink() {
   const curText = cell ? displayOf(cell, styles()) : "";
   const urlIn = el("input", { type: "text", value: curUrl, placeholder: "https://…", style: { width: "100%" } });
   const textIn = el("input", { type: "text", value: curText, style: { width: "100%" } });
+  const style = cell ? cell.s : emptyStyle(sheet(), r, c);
+  const set = (next: Cell | null, label: string, link?: Hyperlink) => {
+    const s = sheet(), before = selSnapshot(), entries: Entry[] = [];
+    const rest = s.hyperlinks.filter((h) => { const p = parseRef(h.ref); return !p || !inRange({ r1: p.r1, c1: p.c1, r2: p.r2, c2: p.c2 }, r, c); });
+    if (link || rest.length !== s.hyperlinks.length) entries.push(linksEntry(s, link ? [...rest, link] : rest));
+    if (next !== (cell || null)) entries.push(cellsEntry(s, [{ r, c, cell: next }], label));
+    if (!entries.length) return;
+    pushEntry(combine(label, entries), before);
+    afterModel();
+  };
   showDialog("Insert link", el("div", null, el("label", null, "Link"), urlIn, el("label", null, "Text"), textIn), [
     { label: "Cancel" },
-    ...(curUrl ? [{ label: "Remove link", action: () => { applyChanges([{ r, c, cell: { v: curText, s: cell ? cell.s : 0 } }], "Remove link"); removeSheetHyperlink(r, c); } }] : []),
+    ...(curUrl ? [{ label: "Remove link", action: () => set(cell?.f && /^HYPERLINK\(/i.test(cell.f) ? { v: curText, s: style } : cell || null, "Remove link") }] : []),
     { label: "OK", primary: true, action: () => {
       let url = urlIn.value.trim();
       if (!url) { urlIn.focus(); return false; }
-      if (!/^[a-z]+:/i.test(url)) url = "https://" + url;
+      if (/^[^\s@/:]+@[^\s@/]+\.[^\s@/]+$/.test(url)) url = "mailto:" + url;
+      else if (!/^[a-z][a-z\d+.-]*:/i.test(url) || /^[\w.-]+:\d/.test(url)) url = "https://" + url;
       const text = textIn.value || url;
-      removeSheetHyperlink(r, c);
-      applyChanges([{ r, c, cell: { v: text, f: `HYPERLINK("${url.replace(/"/g, '""')}","${text.replace(/"/g, '""')}")`, s: cell ? cell.s : 0 } }], "Insert link");
+      // Excel allows 255 characters of text in a formula; a longer address goes in as a link of the cell itself
+      if (url.length > 255 || text.length > 255) set({ v: text, s: style }, "Insert link", { ref: cellRef(r, c), target: url });
+      else set({ v: text, f: `HYPERLINK("${url.replace(/"/g, '""')}","${text.replace(/"/g, '""')}")`, s: style }, "Insert link");
     } },
   ]);
-}
-function removeSheetHyperlink(r: number, c: number) {
-  const s = sheet();
-  const n = s.hyperlinks.length;
-  s.hyperlinks = s.hyperlinks.filter((h) => { const p = parseRef(h.ref); return !p || !inRange({ r1: p.r1, c1: p.c1, r2: p.r2, c2: p.c2 }, r, c); });
-  if (s.hyperlinks.length !== n) s.dirty = true;
 }
 
 // ---------------------------------------------------------------------------
@@ -1525,10 +1657,9 @@ function removeSheetHyperlink(r: number, c: number) {
 function uniqueSheetName(base: string): string {
   const names = new Set(wb().sheets.map((s) => s.name.toLowerCase()));
   if (base === "Sheet") { let n = wb().sheets.length + 1; while (names.has(`sheet${n}`)) n++; return `Sheet${n}`; }
+  base = base.slice(0, 31).trim();   // Excel's limit
   if (!names.has(base.toLowerCase())) return base;
-  let n = 2;
-  while (names.has(`${base} ${n}`.toLowerCase())) n++;
-  return `${base} ${n}`;
+  for (let n = 2; ; n++) { const name = `${base.slice(0, 31 - ` ${n}`.length)} ${n}`; if (!names.has(name.toLowerCase())) return name; }
 }
 
 function addSheet(name?: string, at?: number): Sheet {
@@ -1574,35 +1705,17 @@ async function deleteSheet(i: number) {
   const s = w.sheets[i];
   if (w.sheets.filter((x) => x.state === "visible" && x !== s).length < 1) { flash("A workbook needs at least one visible sheet"); return; }
   if (s.cells.size && !(await F.askYesNo(`Delete sheet "${s.name}"? This cannot be undone.`))) return;
-  w.sheets.splice(i, 1);
-  if (s.rId) (w.removed ||= []).push({ part: s.part, rId: s.rId });
+  if (app.editor?.active) app.editor.finish(null, false);
+  removeSheet(w, w.sheets.indexOf(s));
+  if (internalClip()?.sheet === s) clearInternalClip();
   app.history.clear();
   // the grid may still point at the removed index: switch before anything reads sheet()
   switchSheet(nearestVisible(Math.min(i, w.sheets.length - 1)));
-  setDirty(true);
+  afterModel();   // formulas that used the sheet now say #REF!
 }
 
 function duplicateSheet(i: number) {
-  const w = wb();
-  const src = w.sheets[i];
-  const id = Math.max(0, ...w.sheets.map((s) => s.sheetId)) + 1;
-  const copy = newSheet(uniqueSheetName("Copy of " + src.name), id, "", "");
-  copy.cells = new Map(Array.from(src.cells.entries()).map(([k, c]) => [k, { ...c }]));
-  copy.rows = new Map(Array.from(src.rows.entries()).map(([k, v]) => [k, { ...v }]));
-  copy.cols = src.cols.map((c) => ({ ...c }));
-  copy.merges = src.merges.map((m) => ({ ...m }));
-  copy.freeze = src.freeze ? { ...src.freeze } : null; copy.autoFreeze = src.autoFreeze;
-  copy.view = { ...src.view, tabSelected: false };
-  copy.defaultRowHeight = src.defaultRowHeight; copy.defaultColWidth = src.defaultColWidth;
-  copy.autoFilter = src.autoFilter ? { ...src.autoFilter } : null;
-  copy.hyperlinks = src.hyperlinks.filter((h) => !h.rId).map((h) => ({ ...h }));
-  copy.tabColor = src.tabColor;
-  copy.maxRow = src.maxRow; copy.maxCol = src.maxCol;
-  const keep = new Set(["sheetPr", "sheetFormatPr", "printOptions", "pageMargins", "pageSetup", "headerFooter", "sheetProtection", "conditionalFormatting", "dataValidations", "rowBreaks", "colBreaks"]);
-  copy.rawBlocks = src.rawBlocks.filter((b) => keep.has(b.name)).map((b) => ({ name: b.name, xml: b.xml.replace(/\s+r:id="[^"]*"/g, "") }));
-  copy.rawRootAttrs = src.rawRootAttrs;
-  copy.dirty = true;
-  w.sheets.splice(i + 1, 0, copy);
+  copySheet(wb(), i, uniqueSheetName("Copy of " + wb().sheets[i].name));
   setDirty(true);
   switchSheet(i + 1);
 }
@@ -1628,12 +1741,12 @@ function renameSheetInline(i: number, tab: HTMLElement) {
     if (done) return; done = true;
     const name = input.value.trim();
     if (commit && name && name !== s.name) {
-      if (/[\[\]:*?/\\]/.test(name) || name.length > 31) flash("Sheet names cannot contain [ ] : * ? / \\ and must be at most 31 characters");
+      if (/[\[\]:*?/\\]|^'|'$/.test(name) || name.length > 31) flash("Sheet names cannot contain [ ] : * ? / \\, start or end with ', or be longer than 31 characters");
       else if (w.sheets.some((x, j) => j !== i && x.name.toLowerCase() === name.toLowerCase())) flash("A sheet with that name already exists");
       else {
         const old = s.name;
         const before = selSnapshot();
-        const apply = (from: string, to: string) => { renameSheet(w, i, to); for (const sh of w.sheets) { const pd = pivotDefs.get(sh); if (pd && pd.sourceSheet === from) pd.sourceSheet = to; } renderTabs(); updateStatus(); };
+        const apply = (from: string, to: string) => { renameSheet(w, s, to); for (const sh of w.sheets) { const pd = pivotDefs.get(sh); if (pd && pd.sourceSheet === from) pd.sourceSheet = to; } renderTabs(); updateStatus(); updateFbar(); };
         apply(old, name);
         pushEntry({ label: "Rename sheet", undo() { apply(name, old); }, redo() { apply(old, name); } }, before);
         setDirty(true);
@@ -1828,7 +1941,7 @@ function buildFindbar() {
     try {
       if (opts.regex) { const re = new RegExp(opts.wholeCell ? `^(?:${q})$` : q, opts.caseSensitive ? "u" : "iu"); matcher = (t) => re.test(t); }
       else {
-        const fold = (s: string) => opts.caseSensitive ? s : s.toLocaleLowerCase("tr").replace(/i̇/g, "i");
+        const fold = (s: string) => opts.caseSensitive ? s : foldText(s);
         const fq = fold(q);
         matcher = opts.wholeCell ? (t) => fold(t) === fq : (t) => fold(t).includes(fq);
       }
@@ -1861,8 +1974,9 @@ function buildFindbar() {
     grid().setActive(m.r, m.c);
     showCount();
   };
-  const refresh = () => {
-    buildMatcher(); scan();
+  const refresh = () => { buildMatcher(); scan(); moved(); };
+  /** The selection moved: which match it is at, without searching the sheet again on every arrow key. */
+  const moved = () => {
     // keep position: the match at/after the active cell
     const a = grid().selection.active, si = grid().sheetIdx();
     const idx = matches.findIndex((m) => m.sheet > si || (m.sheet === si && (m.r > a.r || (m.r === a.r && m.c >= a.c))));
@@ -1885,7 +1999,7 @@ function buildFindbar() {
     const q = input.value, rep = replaceIn.value;
     if (opts.regex) { const re = new RegExp(opts.wholeCell ? `^(?:${q})$` : q, (opts.caseSensitive ? "" : "i") + "gu"); return text.replace(re, rep); }
     if (opts.wholeCell) return rep;
-    const fold = (s: string) => opts.caseSensitive ? s : s.toLocaleLowerCase("tr");
+    const fold = (s: string) => opts.caseSensitive ? s : foldText(s);
     let out = "", i = 0; const ft = fold(text), fq = fold(q);
     while (i <= text.length) { const j = ft.indexOf(fq, i); if (j < 0 || !fq) { out += text.slice(i); break; } out += text.slice(i, j) + rep; i = j + q.length; }
     return out;
@@ -1901,6 +2015,7 @@ function buildFindbar() {
     const nt = replacement(text);
     if (nt === text) return null;
     const isFormula = opts.formulas && cell.f !== undefined;
+    if (!isFormula && typeof cell.v === "string" && isIdText(nt)) return { r: m.r, c: m.c, cell: { v: nt, s: cell.s } };   // 0555… stays the text it was
     const nc = isFormula ? inputCell(wb(), s, m.r, m.c, nt) : inputCell(wb(), s, m.r, m.c, typeof cell.v === "string" && /^[=+\-@']/.test(nt) ? "'" + nt : nt);
     return { r: m.r, c: m.c, cell: nc };
   };
@@ -1927,7 +2042,7 @@ function buildFindbar() {
     const entries: Entry[] = [];
     for (const [si, list] of bySheet) { n += list.length; entries.push(cellsEntry(wb().sheets[si], list, "Replace all")); }
     if (!n) { flash("Nothing replaced"); return; }
-    pushEntry({ label: "Replace all", undo() { for (const e of [...entries].reverse()) e.undo(); }, redo() { for (const e of entries) e.redo(); } }, before);
+    pushEntry(combine("Replace all", entries), before);
     afterModel();
     refresh();
     flash(`Replaced ${n} cell${n === 1 ? "" : "s"}`);
@@ -1968,7 +2083,7 @@ function buildFindbar() {
       refresh();
     },
     hide() { bar.hidden = true; this.visible = false; focusGrid(); },
-    step, refresh,
+    step, refresh, moved,
   };
   return handle;
 }
@@ -2018,18 +2133,19 @@ function showContextMenu(e: MouseEvent, hit: Hit) {
   if (hit.type === "colHeader") {
     if (!grid().selection.ranges.some((rg) => isWholeCols(rg) && hit.c >= rg.c1 && hit.c <= rg.c2)) grid().selectCols(hit.c, hit.c);
     const [c1, c2] = selectedCols(); const n = colCount(c1, c2);
+    const picked = pickedLines("col"), many = picked.length > 1 ? "s" : "";
     showMenu(at, [
       { label: "Cut", key: `${MOD}+X`, action: () => copySelection(true) }, { label: "Copy", key: `${MOD}+C`, action: () => copySelection(false) }, { label: "Paste", key: `${MOD}+V`, action: () => pasteFromSystem() },
       { sep: true },
       { label: `Insert ${n} column${n > 1 ? "s" : ""} left`, action: () => insertCols(c1, n) },
       { label: `Insert ${n} column${n > 1 ? "s" : ""} right`, action: () => insertCols(c2 + 1, n) },
-      { label: `Delete column${n > 1 ? "s" : ""} ${colName(c1)}${n > 1 ? "–" + colName(c2) : ""}`, action: () => deleteCols(c1, c2) },
-      { label: `Clear column${n > 1 ? "s" : ""}`, action: () => clearSelection("all") },
+      { label: "Delete " + linesLabel("col", picked), action: () => deletePicked("col") },
+      { label: `Clear column${many}`, action: () => clearSelection("all") },
       { sep: true },
-      { label: `Hide column${n > 1 ? "s" : ""}`, action: () => hideRowsCols("col", true) },
+      { label: `Hide column${many}`, action: () => hidePicked("col") },
       { label: "Unhide all columns", action: () => unhideAll("col") },
       { label: "Resize column…", action: () => columnWidthDialog() },
-      { label: "Fit to data", action: () => autoFit("col", visibleCols(sheet(), c1, c2)) },
+      { label: "Fit to data", action: () => autoFit("col", picked) },
       { sep: true },
       { label: "Sort sheet A → Z", action: () => sortBy(hit.c, true, dataBlock(s, s.autoFilter ? s.autoFilter.r1 : 0, hit.c)) },
       { label: "Sort sheet Z → A", action: () => sortBy(hit.c, false, dataBlock(s, s.autoFilter ? s.autoFilter.r1 : 0, hit.c)) },
@@ -2043,18 +2159,19 @@ function showContextMenu(e: MouseEvent, hit: Hit) {
   if (hit.type === "rowHeader") {
     if (!grid().selection.ranges.some((rg) => isWholeRows(rg) && hit.r >= rg.r1 && hit.r <= rg.r2)) grid().selectRows(hit.r, hit.r);
     const [r1, r2] = selectedRows(); const n = rowCount(r1, r2);
+    const picked = pickedLines("row"), many = picked.length > 1 ? "s" : "";
     showMenu(at, [
       { label: "Cut", key: `${MOD}+X`, action: () => copySelection(true) }, { label: "Copy", key: `${MOD}+C`, action: () => copySelection(false) }, { label: "Paste", key: `${MOD}+V`, action: () => pasteFromSystem() },
       { sep: true },
       { label: `Insert ${n} row${n > 1 ? "s" : ""} above`, action: () => insertRows(r1, n) },
       { label: `Insert ${n} row${n > 1 ? "s" : ""} below`, action: () => insertRows(r2 + 1, n) },
-      { label: `Delete row${n > 1 ? "s" : ""} ${r1 + 1}${n > 1 ? "–" + (r2 + 1) : ""}`, action: () => deleteRows(r1, r2) },
-      { label: `Clear row${n > 1 ? "s" : ""}`, action: () => clearSelection("all") },
+      { label: "Delete " + linesLabel("row", picked), action: () => deletePicked("row") },
+      { label: `Clear row${many}`, action: () => clearSelection("all") },
       { sep: true },
-      { label: `Hide row${n > 1 ? "s" : ""}`, action: () => hideRowsCols("row", true) },
+      { label: `Hide row${many}`, action: () => hidePicked("row") },
       { label: "Unhide all rows", action: () => unhideAll("row") },
       { label: "Resize row…", action: () => rowHeightDialog() },
-      { label: "Fit to data", action: () => autoFit("row", visibleRows(sheet(), r1, r2)) },
+      { label: "Fit to data", action: () => autoFit("row", picked) },
       { sep: true },
       { label: `Freeze up to row ${hit.r + 1}`, action: () => setFreeze(hit.r + 1, s.freeze?.cols || 0) },
     ]);
@@ -2073,8 +2190,8 @@ function showContextMenu(e: MouseEvent, hit: Hit) {
     { sep: true },
     { label: `Insert ${nr} row${nr > 1 ? "s" : ""} above`, action: () => insertRows(rg.r1, nr) },
     { label: `Insert ${nc} column${nc > 1 ? "s" : ""} left`, action: () => insertCols(rg.c1, nc) },
-    { label: `Delete row${nr > 1 ? "s" : ""}`, action: () => deleteRows(rg.r1, isWholeCols(rg) ? rg.r1 : rg.r2) },
-    { label: `Delete column${nc > 1 ? "s" : ""}`, action: () => deleteCols(rg.c1, isWholeRows(rg) ? rg.c1 : rg.c2) },
+    { label: "Delete " + linesLabel("row", pickedLines("row")), action: () => deletePicked("row") },
+    { label: "Delete " + linesLabel("col", pickedLines("col")), action: () => deletePicked("col") },
     { sep: true },
     { label: "Delete contents", key: "Delete", action: () => clearSelection("contents") },
     { label: "Clear formatting", key: `${MOD}+\\`, action: () => clearSelection("formats") },
@@ -2187,7 +2304,7 @@ function buildMenubar() {
         { label: "Strikethrough", key: `${MOD}+5`, checked: cs.strike, action: () => toggleFont("strike") },
         { sep: true },
         { label: "Align", submenu: [
-          { label: "Left", key: `${MOD}+Shift+L`, checked: cs.halign === "left", action: () => applyStyle({ halign: "left" }, "Align left") },
+          { label: "Left", key: `${MOD}+L`, checked: cs.halign === "left", action: () => applyStyle({ halign: "left" }, "Align left") },
           { label: "Centre", key: `${MOD}+Shift+E`, checked: cs.halign === "center", action: () => applyStyle({ halign: "center" }, "Align centre") },
           { label: "Right", key: `${MOD}+Shift+R`, checked: cs.halign === "right", action: () => applyStyle({ halign: "right" }, "Align right") },
           { label: "General", checked: cs.halign === "general", action: () => applyStyle({ halign: null }, "Align") },
@@ -2205,7 +2322,7 @@ function buildMenubar() {
         { sep: true },
         { label: "Column width…", action: () => columnWidthDialog() },
         { label: "Row height…", action: () => rowHeightDialog() },
-        { label: "Fit columns to data", action: () => { const [c1, c2] = selectedCols(); autoFit("col", Array.from({ length: c2 - c1 + 1 }, (_, i) => c1 + i)); } },
+        { label: "Fit columns to data", action: () => autoFit("col", pickedLines("col")) },
         { sep: true },
         { label: "Clear formatting", key: `${MOD}+\\`, action: () => clearFormat() },
       ];
@@ -2282,8 +2399,13 @@ function insertFunction(name: string) {
   // Σ on a column/row of numbers: put the formula below/right of the selection
   if (["SUM", "AVERAGE", "COUNT", "MAX", "MIN"].includes(name) && (rg.r1 !== rg.r2 || rg.c1 !== rg.c2)) {
     const changes: CellChange[] = [];
-    if (rg.r2 > rg.r1) { for (let c = rg.c1; c <= rg.c2; c++) changes.push({ r: rg.r2 + 1, c, cell: inputCell(wb(), sheet(), rg.r2 + 1, c, `=${name}(${cellRef(rg.r1, c)}:${cellRef(rg.r2, c)})`) }); }
-    else { changes.push({ r: rg.r1, c: rg.c2 + 1, cell: inputCell(wb(), sheet(), rg.r1, rg.c2 + 1, `=${name}(${cellRef(rg.r1, rg.c1)}:${cellRef(rg.r1, rg.c2)})`) }); }
+    const filled = (r: number, c: number) => { const cell = sheet().cells.get(key(r, c)); return !!cell && (cell.v !== null || cell.f !== undefined); };
+    // the first row (or column) after the selection with room: what stands there already is not overwritten
+    let r = rg.r2 + 1, at = rg.c2 + 1;
+    for (let c = rg.c1; c <= rg.c2; c++) while (r < MAXR - 1 && filled(r, c)) { r++; c = rg.c1; }
+    while (at < MAXC - 1 && filled(rg.r1, at)) at++;
+    if (rg.r2 > rg.r1) { for (let c = rg.c1; c <= rg.c2; c++) changes.push({ r, c, cell: inputCell(wb(), sheet(), r, c, `=${name}(${cellRef(rg.r1, c)}:${cellRef(rg.r2, c)})`) }); }
+    else { changes.push({ r: rg.r1, c: at, cell: inputCell(wb(), sheet(), rg.r1, at, `=${name}(${cellRef(rg.r1, rg.c1)}:${cellRef(rg.r1, rg.c2)})`) }); }
     applyChanges(changes, name);
     return;
   }
@@ -2380,7 +2502,7 @@ function buildToolbar() {
   btn("borders", "Borders", "⊞ ▾", (b) => showMenu(b, bordersMenu()));
   sep();
   btn("halign", "Horizontal align", icon("alignLeft"), (b) => showMenu(b, [
-    { label: "Left", action: () => applyStyle({ halign: "left" }, "Align left"), key: `${MOD}+Shift+L` }, { label: "Centre", action: () => applyStyle({ halign: "center" }, "Align centre"), key: `${MOD}+Shift+E` }, { label: "Right", action: () => applyStyle({ halign: "right" }, "Align right"), key: `${MOD}+Shift+R` }, { label: "General (numbers right, text left)", action: () => applyStyle({ halign: null }, "Align") },
+    { label: "Left", action: () => applyStyle({ halign: "left" }, "Align left"), key: `${MOD}+L` }, { label: "Centre", action: () => applyStyle({ halign: "center" }, "Align centre"), key: `${MOD}+Shift+E` }, { label: "Right", action: () => applyStyle({ halign: "right" }, "Align right"), key: `${MOD}+Shift+R` }, { label: "General (numbers right, text left)", action: () => applyStyle({ halign: null }, "Align") },
   ]));
   btn("valign", "Vertical align", "⇅ ▾", (b) => showMenu(b, [{ label: "Top", action: () => applyStyle({ valign: "top" }, "Align top") }, { label: "Middle", action: () => applyStyle({ valign: "center" }, "Align middle") }, { label: "Bottom", action: () => applyStyle({ valign: null }, "Align bottom") }]));
   btn("wrap", "Wrap text", "↵", () => applyStyle({ wrap: !activeStyle().wrap }, "Wrap"));
@@ -2519,7 +2641,7 @@ const SHORTCUTS: { group: string; rows: [string, string][] }[] = [
   { group: "Editing", rows: [["Enter / F2", "Edit the cell (Enter commits and moves down, Shift+Enter up)"], ["Type", "Start editing with the typed text; arrows commit and move"], ["Tab / Shift+Tab", "Commit and move right / left (Enter afterwards returns to the starting column)"], ["Esc", "Cancel the edit"], ["Alt+Enter", "New line inside a cell"], ["F4", "Cycle $ anchors of the reference at the caret"], ["Arrows while typing a formula", "Insert / extend a reference (Shift to extend)"], ["Delete / Backspace", "Clear contents"], [`${MOD}+Z / ${MOD}+Y`, "Undo / redo"], [`${MOD}+D / ${MOD}+R`, "Fill down / fill right"], [`${MOD}+;  /  ${MOD}+Shift+;`, "Insert today's date / current time"], [`${MOD}+K`, "Insert link"], ["F9", "Recalculate"]] },
   { group: "Clipboard", rows: [[`${MOD}+C / ${MOD}+X / ${MOD}+V`, "Copy / cut / paste (formulas shift like Google Sheets; cut keeps references)"], [`${MOD}+Shift+V`, "Paste values only"], ["Drag the selection border", "Move cells (hold Ctrl to copy)"], ["Drag the fill handle", "Fill series / copy formulas"]] },
   { group: "Selection", rows: [["Shift+Arrows", "Extend selection"], [`${MOD}+Arrows`, "Jump to the edge of the data"], [`${MOD}+Shift+Arrows`, "Extend to the edge of the data"], [`${MOD}+A`, "Select the data block, then the whole sheet"], [`${MOD}+Space / Shift+Space`, "Select column / row"], [`${MOD}+Home / ${MOD}+End`, "First / last cell"], ["Home / End", "First / last column of the row"], ["Page Up / Page Down", "Scroll a screen"], [`${MOD}+Page Up / Page Down`, "Previous / next sheet"], [`${MOD}+click`, "Add to selection"], ["Shift+click", "Extend selection"], ["Click a header", "Select column / row"], ["Double-click a column edge", "Fit column to its contents"]] },
-  { group: "Formatting", rows: [[`${MOD}+B / I / U`, "Bold / italic / underline"], [`${MOD}+5`, "Strikethrough"], [`${MOD}+Shift+1`, "Number 1,234.56"], [`${MOD}+Shift+2`, "Time"], [`${MOD}+Shift+3`, "Date"], [`${MOD}+Shift+4`, "Currency"], [`${MOD}+Shift+5`, "Percent"], [`${MOD}+Shift+6`, "Scientific"], [`${MOD}+\\`, "Clear formatting"], [`${MOD}+Shift+L / E / R`, "Align left / centre / right"]] },
+  { group: "Formatting", rows: [[`${MOD}+B / I / U`, "Bold / italic / underline"], [`${MOD}+5`, "Strikethrough"], [`${MOD}+Shift+1`, "Number 1,234.56"], [`${MOD}+Shift+2`, "Time"], [`${MOD}+Shift+3`, "Date"], [`${MOD}+Shift+4`, "Currency"], [`${MOD}+Shift+5`, "Percent"], [`${MOD}+Shift+6`, "Scientific"], [`${MOD}+\\`, "Clear formatting"], [`${MOD}+L / ${MOD}+E / ${MOD}+Shift+R`, "Align left / centre / right"]] },
   { group: "Rows, columns, sheets", rows: [[`${MOD}+Alt+=`, "Insert rows (or columns when columns are selected)"], [`${MOD}+Alt+-`, "Delete selected rows / columns"], [`${MOD}+Shift+L`, "Create / remove filter"], ["Shift+F11", "New sheet"], ["Right-click a header or tab", "Row / column / sheet menu"], ["Double-click a tab", "Rename sheet"], ["Drag a tab", "Reorder sheets"]] },
   { group: "View", rows: [[`${MOD}+F / ${MOD}+H`, "Find / find and replace"], ["F3 / Shift+F3", "Next / previous match"], [`${MOD}++ / ${MOD}+- / ${MOD}+0`, "Zoom"], [`${MOD}+wheel`, "Zoom"], ["Shift+wheel", "Horizontal scroll"], [`${MOD}+Shift+D`, "Dark mode"], ["F11", "Full screen"], ["Alt+F, E, V, I, O, D, H", "Open menus"], [`${MOD}+/`, "This list"]] },
 ];
@@ -2662,7 +2784,7 @@ function installGlobalKeys() {
     }
     if (mod && alt) {
       if (k === "=" || k === "+") { prevent(); const rg = rawSel(); if (isWholeCols(rg)) insertCols(rg.c1, colCount(rg.c1, rg.c2)); else { const [r1, r2] = selectedRows(); insertRows(r1, rowCount(r1, r2)); } return; }
-      if (k === "-") { prevent(); const rg = rawSel(); if (isWholeCols(rg)) deleteCols(rg.c1, rg.c2); else { const [r1, r2] = selectedRows(); deleteRows(r1, r2); } return; }
+      if (k === "-") { prevent(); deletePicked(isWholeCols(rawSel()) ? "col" : "row"); return; }
       // AltGr on Windows / Linux arrives as Ctrl+Alt: characters such as @ ₺ # $ [ ] { } \ | start an edit
       if (e.ctrlKey && e.altKey && !e.metaKey && k.length === 1 && !/[\x00-\x1f]/.test(k)) { prevent(); if (app.welcome) hideWelcome(); beginEdit(k, true); return; }
       return;
@@ -2709,12 +2831,13 @@ async function boot() {
   const params = new URLSearchParams(location.search);
   let file = params.get("file");
   const isNew = params.has("new") || (file && file.startsWith("new:"));
+  const newCsv = params.get("new") === "csv" || file === "new:csv";
   if (isNew) file = null;
   else if (!file) { const args = await F.cliArgs(); if (args.length) { file = args[0]; for (const extra of args.slice(1)) F.openInNewWindow(extra); } }
   if (file) await openPath(file);
   else if (!isNew) { const recovered = await findRecoveries(); await buildWelcome(recovered); showWelcome(); }
-  if (isNew && (params.get("new") === "csv" || file === "new:csv")) newWorkbook("csv");
-  app.dirty = false; updateTitle();
+  if (newCsv) newWorkbook("csv");
+  if (!file) { app.dirty = false; updateTitle(); }
   focusGrid();
   requestAnimationFrame(() => revealWindow());
   setTimeout(revealWindow, 400);

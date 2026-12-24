@@ -360,19 +360,19 @@ export class Grid {
       if (r > 0 && Math.abs(py - top) <= RESIZE_ZONE) return { type: "rowResize", r: r - 1 };
       return { type: "rowHeader", r };
     }
+    const c = colAt(px), r = rowAt(py);
+    // filter button: before the fill handle, which covers its corner when the header cell is selected
+    const s = this.sheet();
+    if (s.autoFilter && r === s.autoFilter.r1 && c >= s.autoFilter.c1 && c <= s.autoFilter.c2) {
+      const cr = this.cellRect(r, c);
+      const b = this.filterBtnRect(cr.x, cr.y, cr.w, cr.h);
+      if (px >= b.x - 2 && py >= b.y - 2 && px <= b.x + b.s && py <= b.y + b.s) return { type: "filterBtn", c, r };
+    }
     // fill handle?
     const sel = this.selection.ranges[0];
     const rr = this.rangeRect(sel);
     const hx = rr.x + rr.w, hy = rr.y + rr.h;
     if (Math.abs(px - hx) <= FILL_HANDLE && Math.abs(py - hy) <= FILL_HANDLE) return { type: "fillHandle" };
-    const c = colAt(px), r = rowAt(py);
-    // filter button
-    const s = this.sheet();
-    if (s.autoFilter && r === s.autoFilter.r1 && c >= s.autoFilter.c1 && c <= s.autoFilter.c2) {
-      const cr = this.cellRect(r, c);
-      const b = this.filterBtnRect(cr.x, cr.y, cr.w, cr.h);
-      if (px >= b.x - 2 && py >= b.y - 2 && px <= b.x + b.s + 2 && py <= b.y + b.s + 2) return { type: "filterBtn", c, r };
-    }
     void fr; void fc;
     return { type: "cell", r, c };
   }

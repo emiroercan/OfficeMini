@@ -39,9 +39,20 @@ function localeShortDate(): string {
   if (l.dateOrder === "ymd") return "yyyy-mm-dd";
   return l.dateSep === "." ? "dd.mm.yyyy" : "dd/mm/yyyy";
 }
+/** Built-in currency and accounting formats: Excel shows them with the system's currency. */
+function moneyFormat(id: number): string | null {
+  const s = `"${current.currency}"`;
+  switch (id) {
+    case 5: return `${s}#,##0_);(${s}#,##0)`; case 6: return `${s}#,##0_);[Red](${s}#,##0)`;
+    case 7: return `${s}#,##0.00_);(${s}#,##0.00)`; case 8: return `${s}#,##0.00_);[Red](${s}#,##0.00)`;
+    case 41: return '_(* #,##0_);_(* (#,##0);_(* "-"_);_(@_)'; case 43: return '_(* #,##0.00_);_(* (#,##0.00);_(* "-"??_);_(@_)';
+    case 42: return `_(${s}* #,##0_);_(${s}* (#,##0);_(${s}* "-"_);_(@_)`; case 44: return `_(${s}* #,##0.00_);_(${s}* (#,##0.00);_(${s}* "-"??_);_(@_)`;
+  }
+  return null;
+}
 export function formatCodeFor(id: number, custom: Map<number, string>): string {
-  const c = custom.get(id);
-  if (c !== undefined) return c;
+  const c = custom.get(id) ?? moneyFormat(id);
+  if (c) return c;
   if (id === 14) return localeShortDate();
   if (id === 22) return localeShortDate() + " h:mm";
   return BUILTIN[id] ?? "General";
@@ -64,6 +75,16 @@ export function dateToSerial(d: Date, date1904 = false): number {
   if (!date1904 && s < 61) s -= 1;
   return s;
 }
+/**
+ * Text for a search that ignores case. The four Turkish i's count as one letter: which of them a
+ * capital I stands for depends on the language of the word, and "info" must find "INFO" in either.
+ * Every character keeps its place, so a position in the result is a position in the text.
+ */
+export function foldText(s: string): string {
+  const t = s.replace(/[Iİı]/g, "i"), low = t.toLowerCase();
+  return low.length === s.length ? low : Array.from(t, (ch) => { const l = ch.toLowerCase(); return l.length === ch.length ? l : ch; }).join("");
+}
+
 export function todaySerial(date1904 = false): number { const n = new Date(); return Math.floor(dateToSerial(new Date(Date.UTC(n.getFullYear(), n.getMonth(), n.getDate())), date1904)); }
 export function nowSerial(date1904 = false): number { const n = new Date(); return dateToSerial(new Date(Date.UTC(n.getFullYear(), n.getMonth(), n.getDate(), n.getHours(), n.getMinutes(), n.getSeconds())), date1904); }
 
@@ -221,9 +242,14 @@ function pad(n: number, len: number): string { let s = String(Math.abs(Math.trun
 function fmtGeneral(v: number): string {
   if (!isFinite(v)) return isError({ e: "" }) ? "#NUM!" : String(v);
   if (v === 0) return "0";
+  const sign = v < 0 ? "-" : "";
+  let s = plainDigits(Math.abs(v));
+  if (s.includes(".")) s = s.replace(/\.?0+$/, "");
+  return (sign + s).replace(".", current.decimal);
+}
+/** Fifteen significant digits of a positive number in plain decimal notation. */
+function plainDigits(v: number): string {
   let s = v.toPrecision(15);
-  let sign = "";
-  if (s[0] === "-") { sign = "-"; s = s.slice(1); }
   const m = /^(\d+)(?:\.(\d+))?e([+-]\d+)$/.exec(s);
   if (m) {
     const digits = m[1] + (m[2] || "");
@@ -232,8 +258,19 @@ function fmtGeneral(v: number): string {
     else if (point >= digits.length) s = digits + "0".repeat(point - digits.length);
     else s = digits.slice(0, point) + "." + digits.slice(point);
   }
-  if (s.includes(".")) s = s.replace(/\.?0+$/, "");
-  return (sign + s).replace(".", current.decimal);
+  return s;
+}
+/**
+ * toFixed on the decimal digits rather than the binary value: 1.005 is stored a hair below that,
+ * so toFixed(2) says 1.00 where Excel, and anyone reading the cell, expects 1.01.
+ */
+function fixed(n: number, d: number): string {
+  if (Number.isInteger(n) && n < 1e15) return d ? String(n) + "." + "0".repeat(d) : String(n);
+  const [i, f = ""] = plainDigits(n).split(".");
+  let digits = i + f.slice(0, d).padEnd(d, "0");
+  if (f.length > d && f[d] >= "5") digits = (BigInt(digits) + 1n).toString().padStart(digits.length, "0");
+  const cut = digits.length - d;
+  return d ? digits.slice(0, cut) + "." + digits.slice(cut) : digits;
 }
 
 function groupInt(intStr: string): string {
@@ -254,9 +291,9 @@ function renderNumber(sec: Section, v: number): string {
   if (sec.exp) {
     let e = n === 0 ? 0 : Math.floor(Math.log10(n));
     let mant = n / Math.pow(10, e);
-    mant = parseFloat(mant.toFixed(sec.fracDigits));
+    mant = parseFloat(fixed(mant, sec.fracDigits));
     if (mant >= 10) { mant /= 10; e++; }
-    let m = mant.toFixed(sec.fracDigits);
+    let m = fixed(mant, sec.fracDigits);
     if (sec.fracDigits > sec.fracMin) m = m.replace(/\.?0+$/, "");
     numText = m.replace(".", current.decimal) + "E" + (e < 0 ? "-" : sec.exp.plus ? "+" : "") + pad(Math.abs(e), sec.exp.digits);
   } else if (sec.fraction) {
@@ -267,8 +304,7 @@ function renderNumber(sec: Section, v: number): string {
     for (let d = 1; d <= maxDen; d++) { const nn = Math.round(frac * d); const err = Math.abs(frac - nn / d); if (err < bestErr) { bestErr = err; bestN = nn; bestD = d; if (err === 0) break; } }
     numText = (whole ? whole + " " : "") + (bestN ? `${bestN}/${bestD}` : whole ? "" : "0");
   } else {
-    const fixed = n.toFixed(Math.min(sec.fracDigits, 20));
-    let [intPart, fracPart = ""] = fixed.split(".");
+    let [intPart, fracPart = ""] = fixed(n, Math.min(sec.fracDigits, 20)).split(".");
     if (sec.fracDigits > sec.fracMin) fracPart = fracPart.replace(new RegExp(`0{0,${sec.fracDigits - sec.fracMin}}$`), "");
     if (intPart === "0" && sec.intMin === 0) intPart = "";
     while (intPart.length < sec.intMin && intPart.length < 30) intPart = "0" + intPart;
@@ -284,7 +320,7 @@ function renderNumber(sec: Section, v: number): string {
 function renderDate(sec: Section, v: number, date1904: boolean): string {
   if (v < 0 || v >= 2958466) return fmtGeneral(v);   // no date Excel can show: the number itself, never ####
   const totalSec = Math.round(v * 86400);
-  const d = serialToDate(Math.floor(v), date1904);
+  const d = serialToDate(Math.floor(totalSec / 86400), date1904);   // a hair before midnight is the next day
   const daySec = ((totalSec % 86400) + 86400) % 86400;
   const h24 = Math.floor(daySec / 3600), mi = Math.floor((daySec % 3600) / 60), ss = daySec % 60;
   const y = d.getUTCFullYear(), mo = d.getUTCMonth(), dd = d.getUTCDate(), wd = d.getUTCDay();
@@ -297,9 +333,9 @@ function renderDate(sec: Section, v: number, date1904: boolean): string {
     if (t.t !== "date") continue;
     const s = t.s;
     const lower = s.toLowerCase();
-    if (lower === "[h]") { out += String(Math.floor(v * 24)); continue; }
-    if (lower === "[m]") { out += String(Math.floor(v * 1440)); continue; }
-    if (lower === "[s]") { out += String(Math.floor(v * 86400)); continue; }
+    if (lower === "[h]") { out += String(Math.floor(totalSec / 3600)); continue; }
+    if (lower === "[m]") { out += String(Math.floor(totalSec / 60)); continue; }
+    if (lower === "[s]") { out += String(totalSec); continue; }
     if (lower === "yyyy") out += String(y);
     else if (lower === "yy") out += pad(y % 100, 2);
     else if (lower === "mmmmm") out += current.months[mo][0];
@@ -436,7 +472,7 @@ export function parseInput(text: string, loc: Locale = current, date1904 = false
   if (s.length <= 6 && /^[dDyY]/.test(s)) { const tl = s.toLocaleLowerCase("tr"); if (tl === "doğru" || tl === "yanlış") return { value: tl === "doğru" }; } // locale lowercasing is slow: only for candidates
   // percent
   let m = /^(-?)\s*([\d.,\s]+)\s*%$/.exec(s);
-  if (m) { const n = parseLocaleNumber(m[2], loc); if (n !== null) return { value: (m[1] ? -n : n) / 100, format: /[.,]\d/.test(m[2]) ? "0.00%" : "0%" }; }
+  if (m) { const n = parseLocaleNumber(m[2], loc); if (n !== null) return { value: Number((m[1] ? "-" : "") + n + (/e/.test(String(n)) ? "" : "e-2")), format: /[.,]\d/.test(m[2]) ? "0.00%" : "0%" }; }
   // currency: symbol before or after, ₺ $ € £ TL USD EUR
   m = /^(-?)\s*(₺|\$|€|£|TL|USD|EUR|GBP|TRY)?\s*([\d.,\s]+)\s*(₺|\$|€|£|TL|USD|EUR|GBP|TRY)?$/i.exec(s);
   if (m && (m[2] || m[4])) {
@@ -448,6 +484,7 @@ export function parseInput(text: string, loc: Locale = current, date1904 = false
       return { value: m[1] ? -n : n, format: suffix ? `#,##0.00 "${symbol}"` : `"${symbol}"#,##0.00` };
     }
   }
+  if (/^\+\d{8,}$/.test(s)) return { value: text };   // +90533...: a phone number, not a sum
   // A day.month.year pattern is a date even where "." is the thousands separator (09.09.2026).
   const dm = /^(\d{1,2})([./-])(\d{1,2})\2(\d{2}|\d{4})$/.exec(s);
   const looksLikeDate = !!dm && (+dm[3] >= 1 && +dm[3] <= 12 || +dm[1] >= 1 && +dm[1] <= 12) && +dm[1] <= 31 && +dm[3] <= 31;
@@ -459,65 +496,75 @@ export function parseInput(text: string, loc: Locale = current, date1904 = false
   }
   // ISO date / datetime
   m = /^(\d{4})-(\d{1,2})-(\d{1,2})(?:[T ](\d{1,2}):(\d{2})(?::(\d{2}))?)?$/.exec(s);
-  if (m) return dateResult(+m[1], +m[2] - 1, +m[3], m[4] ? +m[4] : 0, m[5] ? +m[5] : 0, m[6] ? +m[6] : 0, m[4] ? "yyyy-mm-dd hh:mm" : "yyyy-mm-dd", date1904);
+  if (m) return dateResult(+m[1], +m[2] - 1, +m[3], m[4] ? +m[4] : 0, m[5] ? +m[5] : 0, m[6] ? +m[6] : 0, m[4] ? "yyyy-mm-dd hh:mm" : "yyyy-mm-dd", date1904) || { value: text };
   // numeric date with separators in locale order
-  m = /^(\d{1,4})([./-])(\d{1,2})\2(\d{1,4})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/.exec(s);
-  if (m) {
+  m = /^(\d{4}|\d{1,2})([./-])(\d{1,2})\2(\d{4}|\d{1,2})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/.exec(s);
+  if (m && (m[1].length === 4) !== (m[4].length === 4 || (m[1].length < 3 && m[4].length === 2))) {   // the year has two or four digits: 1.2.3 is a version number
     const a = +m[1], b = +m[3], c = +m[4];
+    const sep = m[2], us = loc.dateOrder === "mdy" && sep !== ".";
     let y: number, mo: number, d: number;
     if (m[1].length === 4) { y = a; mo = b - 1; d = c; }
-    else if (loc.dateOrder === "mdy" && m[2] === "/") { mo = a - 1; d = b; y = c; }
+    else if (us) { mo = a - 1; d = b; y = c; }
     else { d = a; mo = b - 1; y = c; }
-    if (y < 100) y += y < 30 ? 2000 : 1900;
-    if (mo >= 0 && mo < 12 && d >= 1 && d <= 31) {
-      const sep = m[2];
-      const code = m[1].length === 4 ? "yyyy-mm-dd" : loc.dateOrder === "mdy" && sep === "/" ? "m/d/yyyy" : `dd${sep}mm${sep}yyyy`;
-      return dateResult(y, mo, d, m[5] ? +m[5] : 0, m[6] ? +m[6] : 0, m[7] ? +m[7] : 0, m[5] ? code + " hh:mm" : code, date1904);
-    }
+    if (m[1].length !== 4 && y < 100) y += y < 30 ? 2000 : 1900;
+    const code = m[1].length === 4 ? "yyyy-mm-dd" : us ? `m${sep}d${sep}yyyy` : `dd${sep}mm${sep}yyyy`;
+    return dateResult(y, mo, d, m[5] ? +m[5] : 0, m[6] ? +m[6] : 0, m[7] ? +m[7] : 0, m[5] ? code + " hh:mm" : code, date1904) || { value: text };
   }
   // "9 Eylül 2026", "9 Sep 2026", "September 9, 2026"
   m = /^(\d{1,2})\s+([\p{L}]+)\.?\s+(\d{4})$/u.exec(s);
-  if (m && monthIndex(m[2]) !== undefined) return dateResult(+m[3], monthIndex(m[2])!, +m[1], 0, 0, 0, "d mmmm yyyy", date1904);
+  if (m && monthIndex(m[2]) !== undefined) return dateResult(+m[3], monthIndex(m[2])!, +m[1], 0, 0, 0, "d mmmm yyyy", date1904) || { value: text };
   m = /^([\p{L}]+)\.?\s+(\d{1,2}),?\s+(\d{4})$/u.exec(s);
-  if (m && monthIndex(m[1]) !== undefined) return dateResult(+m[3], monthIndex(m[1])!, +m[2], 0, 0, 0, "mmmm d, yyyy", date1904);
+  if (m && monthIndex(m[1]) !== undefined) return dateResult(+m[3], monthIndex(m[1])!, +m[2], 0, 0, 0, "mmmm d, yyyy", date1904) || { value: text };
   // time
   m = /^(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(am|pm)?$/i.exec(s);
-  if (m) {
+  if (m && +m[2] < 60 && (!m[3] || +m[3] < 60) && (!m[4] || (+m[1] >= 0 && +m[1] <= 12))) {
     let h = +m[1];
     if (m[4]) { if (m[4].toLowerCase() === "pm" && h < 12) h += 12; if (m[4].toLowerCase() === "am" && h === 12) h = 0; }
-    return { value: (h * 3600 + +m[2] * 60 + (m[3] ? +m[3] : 0)) / 86400, format: m[4] ? "h:mm AM/PM" : m[3] ? "hh:mm:ss" : "hh:mm" };
+    return { value: (h * 3600 + +m[2] * 60 + (m[3] ? +m[3] : 0)) / 86400, format: m[4] ? "h:mm AM/PM" : h >= 24 ? (m[3] ? "[h]:mm:ss" : "[h]:mm") : m[3] ? "hh:mm:ss" : "hh:mm" };
   }
   return { value: text };
 }
 
-function dateResult(y: number, mo: number, d: number, h: number, mi: number, s: number, code: string, date1904: boolean): Parsed {
-  const serial = dateToSerial(new Date(Date.UTC(y, mo, d, h, mi, s)), date1904);
-  return { value: serial, format: code };
+/** A date that exists, or null: 31.02.2024 is not 2 March. */
+function dateResult(y: number, mo: number, d: number, h: number, mi: number, s: number, code: string, date1904: boolean): Parsed | null {
+  const at = new Date(Date.UTC(y, mo, d, h, mi, s));
+  if (y < 1900 || y > 9999 || at.getUTCMonth() !== mo || at.getUTCDate() !== d || h > 23 || mi > 59 || s > 59) return null;
+  return { value: dateToSerial(at, date1904), format: code };
 }
 
-/** Parse a number written with the locale's separators; also accepts the other convention when unambiguous. */
+/**
+ * Parse a number written with the locale's separators; also accepts the other convention when
+ * unambiguous. Anything that is not laid out like a number (a phone number, an IP address, 1.2.3)
+ * is null, and so are digits a number cannot hold exactly: joining or rounding them would change
+ * what was typed.
+ */
 export function parseLocaleNumber(s: string, loc: Locale = current): number | null {
-  let t = s.replace(/\s/g, "");
-  if (!t || !/\d/.test(t) || !/^[+-]?[\d.,]+(e[+-]?\d+)?$/i.test(t)) return null;
+  const m = /^([+-]?)\s*((?:\d|[.,]\d)[\d., ]*)(e[+-]?\d+)?$/i.exec(s.trim().replace(/[\u00a0\u202f]/g, " "));
+  if (!m) return null;
+  let t = m[2].trimEnd();
   const dec = loc.decimal, tho = loc.thousands;
-  const hasDec = t.includes(dec), hasTho = t.includes(tho);
-  if (hasDec && hasTho) {
-    // decimal must come last
-    if (t.lastIndexOf(dec) < t.lastIndexOf(tho)) return null;
-    t = t.split(tho).join("").replace(dec, ".");
-  } else if (hasDec) {
-    // a single separator: decimal, unless it looks like grouping (e.g. "1.234" in TR could be 1234 or 1,234...)
-    const parts = t.split(dec);
-    if (parts.length > 2) t = parts.join(""); // multiple => grouping in the other convention? treat as thousands
-    else t = t.replace(dec, ".");
-  } else if (hasTho) {
-    const parts = t.split(tho);
-    // "1,234" (US typed in TR) with exactly 3 digits after -> thousands; otherwise other-locale decimal
-    if (parts.length === 2 && parts[1].length !== 3) t = parts.join(".");
-    else t = parts.join("");
+  const grouped = (x: string, sep: string) => new RegExp(`^[1-9]\\d{0,2}(\\${sep}\\d{3})+$`).test(x);
+  if (t.includes(" ")) {
+    const g = /^([\d ]+)([.,]\d+)?$/.exec(t);   // 1 234 567,89
+    if (!g || !grouped(g[1], " ")) return null;
+    t = g[1].replace(/ /g, "") + (g[2] ? "." + g[2].slice(1) : "");
+  } else if (t.includes(".") && t.includes(",")) {
+    const d = t.lastIndexOf(".") > t.lastIndexOf(",") ? "." : ",", at = t.indexOf(d);   // the last one is the decimal point, whichever it is
+    if (at !== t.lastIndexOf(d) || !grouped(t.slice(0, at), d === "." ? "," : ".")) return null;
+    t = t.slice(0, at).replace(/[.,]/g, "") + "." + t.slice(at + 1);
+  } else {
+    const sep = t.includes(dec) ? dec : t.includes(tho) ? tho : null;
+    if (sep) {
+      const parts = t.split(sep);
+      if (parts.length > 2 || (sep === tho && parts[1].length === 3 && grouped(t, sep))) { if (!grouped(t, sep)) return null; t = parts.join(""); }
+      else if (sep === tho && !parts[1]) return null;   // "1." is the start of a list
+      else t = parts.join(".");
+    }
   }
-  const n = Number(t);
-  return isNaN(n) ? null : n;
+  const n = Number(m[1] + t + (m[3] || ""));
+  if (!isFinite(n)) return null;
+  if (!m[3] && /^\d{16,}$/.test(t) && BigInt(Math.abs(n)) !== BigInt(t)) return null;
+  return n;
 }
 
 /** Text shown in the formula bar / cell editor for a value. */

@@ -2,11 +2,12 @@
 // functions leave the cell's cached value untouched (Excel recalculates on
 // open because the writer sets fullCalcOnLoad).
 import { Workbook, Sheet, Cell, Value, CellError, key, isError, MAXR, MAXC, RefParts, parseRef } from "../model";
-import { tokenize, Token } from "./tokens";
-import { formatValue, parseInput, todaySerial, nowSerial, serialToDate, dateToSerial, locale, parseLocaleNumber } from "../numfmt";
+import { tokenize, Token, formulaFromFile, functionName, TURKISH_FUNCTIONS } from "./tokens";
+import { formatValue, parseInput, todaySerial, nowSerial, serialToDate, dateToSerial, locale } from "../numfmt";
 
 export type Val = number | string | boolean | CellError | null;
-export interface Arr { rows: number; cols: number; get(i: number, j: number): Val; }
+/** `full`: the size as written, when a range was cut down to the part of the sheet in use (what is beyond is blank). */
+export interface Arr { rows: number; cols: number; get(i: number, j: number): Val; full?: { rows: number; cols: number }; }
 type Any = Val | Arr;
 
 const ERR = (e: string): CellError => ({ e });
@@ -130,7 +131,7 @@ function numToText(v: number): string {
   if (/e/i.test(s)) s = v.toLocaleString("en-US", { useGrouping: false, maximumFractionDigits: 15 });
   return s;
 }
-function mapAny(v: Any, f: (x: Val) => Val): Any { if (!isArr(v)) return f(v); const a = v; return { rows: a.rows, cols: a.cols, get: (i, j) => f(a.get(i, j)) }; }
+function mapAny(v: Any, f: (x: Val) => Val): Any { if (!isArr(v)) return f(v); const a = v; return { rows: a.rows, cols: a.cols, full: a.full, get: (i, j) => f(a.get(i, j)) }; }
 /** Element-wise binary operation with Excel broadcasting: single row/column/cell operands stretch, other size mismatches give #N/A. */
 function zipAny(l: Any, r: Any, f: (a: Val, b: Val) => Val): Any {
   if (!isArr(l) && !isArr(r)) return f(l, r);
@@ -138,11 +139,13 @@ function zipAny(l: Any, r: Any, f: (a: Val, b: Val) => Val): Any {
   const rows = Math.max(la ? la.rows : 1, ra ? ra.rows : 1), cols = Math.max(la ? la.cols : 1, ra ? ra.cols : 1);
   const pick = (a: Arr | null, v: Any, i: number, j: number): Val => {
     if (!a) return v as Val;
-    const ii = a.rows === 1 ? 0 : i, jj = a.cols === 1 ? 0 : j;
-    if (ii >= a.rows || jj >= a.cols) return NA;
-    return a.get(ii, jj);
+    const fr = a.full?.rows ?? a.rows, fc = a.full?.cols ?? a.cols;
+    const ii = fr === 1 ? 0 : i, jj = fc === 1 ? 0 : j;
+    if (ii >= fr || jj >= fc) return NA;
+    return ii < a.rows && jj < a.cols ? a.get(ii, jj) : null;
   };
-  return { rows, cols, get: (i, j) => { const a = pick(la, l, i, j), b = pick(ra, r, i, j); if (isError(a)) return a; if (isError(b)) return b; return f(a, b); } };
+  const full = (la && la.full) || (ra && ra.full) ? { rows: Math.max(la ? sizeOf(la).rows : 1, ra ? sizeOf(ra).rows : 1), cols: Math.max(la ? sizeOf(la).cols : 1, ra ? sizeOf(ra).cols : 1) } : undefined;
+  return { rows, cols, full, get: (i, j) => { const a = pick(la, l, i, j), b = pick(ra, r, i, j); if (isError(a)) return a; if (isError(b)) return b; return f(a, b); } };
 }
 function toBool(v: Val): boolean | CellError {
   if (typeof v === "boolean") return v;
@@ -159,54 +162,64 @@ function* iterate(v: Any): Generator<Val> {
   else yield v;
 }
 
+/** Fifteen significant digits is what Excel compares: 0.1+0.2 equals 0.3. */
+const sig15 = (v: number) => (Number.isInteger(v) ? v : Number(v.toPrecision(15)));
+/** Lower case for matching; "İ" becomes a plain "i" (one character, so positions in the text hold). */
+function lower(s: string): string { const l = s.replace(/İ/g, "i").toLowerCase(); return l; }
+
 function compare(a: Val, b: Val): number {
   const rank = (v: Val) => (typeof v === "number" ? 0 : typeof v === "string" ? 1 : typeof v === "boolean" ? 2 : 0);
   if (a === null) a = typeof b === "string" ? "" : typeof b === "boolean" ? false : 0;
   if (b === null) b = typeof a === "string" ? "" : typeof a === "boolean" ? false : 0;
   const ra = rank(a), rb = rank(b);
   if (ra !== rb) return ra - rb;
-  if (typeof a === "number" && typeof b === "number") return a - b;
-  if (typeof a === "string" && typeof b === "string") { const x = a.toLowerCase(), y = b.toLowerCase(); return x < y ? -1 : x > y ? 1 : 0; }
+  if (typeof a === "number" && typeof b === "number") { const d = a - b; return d === 0 || Math.abs(d) > 1e-9 * Math.abs(a) ? d : sig15(a) - sig15(b); }
+  if (typeof a === "string" && typeof b === "string") { const x = lower(a), y = lower(b); return x < y ? -1 : x > y ? 1 : 0; }
   return (a ? 1 : 0) - (b ? 1 : 0);
 }
 
-/** Excel criteria: ">10", "<>x", "*ab?", "=", "5", "text" */
+/** Excel wildcards as a test on text: "*", "?", and "~" to mean the character itself. */
+function wildcard(pattern: string): (s: string) => boolean { const re = new RegExp("^" + wildcardSource(lower(pattern)) + "$", "s"); return (s) => re.test(lower(s)); }
+function wildcardSource(p: string): string {
+  return p.replace(/~([*?~])|([*?])|([.+^${}()|[\]\\])/g, (_m, lit, wild, special) => (lit ? "\\" + lit : wild ? (wild === "*" ? ".*" : ".") : "\\" + special));
+}
+const hasWildcard = (v: Val): v is string => typeof v === "string" && /[*?]/.test(v);
+
+/** Excel criteria: ">10", ">=01.09.2026", "<>x", "*ab?", "=", "5", "text" */
 function makeCriteria(crit: Val): (v: Val) => boolean {
-  // Numeric / boolean criteria compare directly (a text round trip would lose digits of barcodes and IDs)
-  if (typeof crit === "number") { const n = crit; return (v) => typeof v === "number" && v === n; }
+  // Numeric / boolean criteria compare directly (a text round trip would lose digits of barcodes and IDs); a number kept as text counts too
+  if (typeof crit === "number") { const n = sig15(crit), t = String(crit); return (v) => (typeof v === "number" ? sig15(v) === n : typeof v === "string" && v === t); }
   if (typeof crit === "boolean") { const b = crit; return (v) => v === b; }
   let s = crit === null ? "" : typeof crit === "string" ? crit : toStr(crit);
   let op = "=";
-  const m = /^(<>|>=|<=|=|<|>)(.*)$/.exec(s);
+  const m = /^(<>|>=|<=|=|<|>)(.*)$/s.exec(s);
   if (m) { op = m[1]; s = m[2]; }
-  const st = s.trim();
-  const numCrit = st !== "" && /\d/.test(st) ? (parseLocaleNumber(st, locale()) ?? (/^[+-]?\d+(\.\d+)?$/.test(st) ? parseFloat(st) : null)) : null;
+  const typed = /\d/.test(s) ? parseInput(s, locale()).value : null;   // a number, a percentage or a date as the user would type it
+  const numCrit = typeof typed === "number" ? sig15(typed) : /^\s*[+-]?\d+(\.\d+)?\s*$/.test(s) && s.trim().length < 16 ? parseFloat(s) : null;
   if (op === "=" || op === "<>") {
     const neg = op === "<>";
-    if (/[*?]/.test(s)) {
-      const re = new RegExp("^" + s.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".") + "$", "i");
-      return (v) => { const r = v !== null && re.test(toStr(v)); return neg ? !r : r; };
-    }
+    if (/[*?~]/.test(s)) { const match = wildcard(s); return (v) => (typeof v === "string" && match(v)) !== neg; }
+    const want = lower(s);
     return (v) => {
       let r: boolean;
-      if (numCrit !== null && typeof v === "number") r = v === numCrit;
+      if (numCrit !== null && typeof v === "number") r = sig15(v) === numCrit;
       else if (s === "") r = v === null || v === "";
-      else r = typeof v !== "number" && v !== null && toStr(v).toLowerCase() === s.toLowerCase();
-      return neg ? !r : r;
+      else r = typeof v !== "number" && v !== null && lower(toStr(v)) === want;
+      return r !== neg;
     };
   }
   return (v) => {
-    if (numCrit !== null) { if (typeof v !== "number") return false; return op === ">" ? v > numCrit : op === "<" ? v < numCrit : op === ">=" ? v >= numCrit : v <= numCrit; }
+    if (numCrit !== null) { if (typeof v !== "number") return false; const c = compare(v, numCrit); return op === ">" ? c > 0 : op === "<" ? c < 0 : op === ">=" ? c >= 0 : c <= 0; }
     if (v === null || typeof v === "number") return false;
     const c = compare(v, s);
     return op === ">" ? c > 0 : op === "<" ? c < 0 : op === ">=" ? c >= 0 : c <= 0;
   };
 }
 
-function wildcardMatch(pattern: string, s: string): boolean {
-  const re = new RegExp("^" + pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".") + "$", "i");
-  return re.test(s);
-}
+/** Thrown when formulas are nested too deep in each other to go on: this cell has to be calculated first. */
+class Deferred { constructor(public sheet: Sheet, public r: number, public c: number) {} }
+const MAX_DEPTH = 120;
+const VOLATILE = /(^|[^\p{L}\d_.])(TODAY|NOW|RAND|RANDBETWEEN|OFFSET|INDIRECT|CELL|INFO)\s*\(/iu;
 
 // ---- engine ------------------------------------------------------------------
 
@@ -221,7 +234,7 @@ export class Engine {
   constructor(public wb: Workbook) {}
 
   /** Normalised key for exact matching: case-insensitive for strings, type-exact otherwise. */
-  keyOf(v: Val): string { return typeof v + "\u0000" + (typeof v === "string" ? v.toLowerCase() : String(v)); }
+  keyOf(v: Val): string { return typeof v + "\u0000" + (typeof v === "string" ? lower(v) : typeof v === "number" ? String(sig15(v)) : String(v)); }
 
   /**
    * value -> first-index map for a lookup vector, memoised for the whole recalc pass. N exact
@@ -229,15 +242,15 @@ export class Engine {
    * apiece - the XLOOKUP/VLOOKUP/MATCH O(N^2) freeze on large sheets. Returns null when the
    * argument is not a plain cell range (so it has no stable key); the caller scans linearly then.
    */
-  exactIndex(node: Node | undefined, arr: Arr, sheet: Sheet, byRow: boolean, colOffset = 0): Map<string, number> | null {
+  exactIndex(node: Node | undefined, arr: Arr, sheet: Sheet, byRow: boolean, colOffset = 0, last = false): Map<string, number> | null {
     if (!node || node.t !== "ref") return null;
     const rf = node.ref; const sh = this.sheetByName(rf.sheet, sheet); if (!sh) return null;
-    const key = sh.name + "|" + rf.r1 + "," + rf.c1 + "," + rf.r2 + "," + rf.c2 + "|" + (byRow ? "R" : "C") + colOffset;
+    const key = sh.name + "|" + rf.r1 + "," + rf.c1 + "," + rf.r2 + "," + rf.c2 + "|" + (byRow ? "R" : "C") + colOffset + (last ? "L" : "");
     let m = this.lookupIndex.get(key);
     if (m) return m;
     m = new Map<string, number>();
     const n = byRow ? arr.rows : arr.cols;
-    for (let i = 0; i < n; i++) { const v = (byRow ? arr.get(i, colOffset) : arr.get(colOffset, i)) as Val; const k = this.keyOf(v); if (!m.has(k)) m.set(k, i); }
+    for (let i = 0; i < n; i++) { const v = (byRow ? arr.get(i, colOffset) : arr.get(colOffset, i)) as Val; const k = this.keyOf(v); if (last || !m.has(k)) m.set(k, i); }
     this.lookupIndex.set(key, m);
     return m;
   }
@@ -248,30 +261,74 @@ export class Engine {
     return this.wb.sheets.find((s) => s.name.toLowerCase() === lower) || null;
   }
 
+  private depth = 0;
+  private foreign = false;     // the formula being evaluated uses something we do not support
+
   /** Value of a cell, evaluating its formula when needed (memoised per pass). */
   cellValue(sheet: Sheet, r: number, c: number): Val {
     const cell = sheet.cells.get(key(r, c));
     if (!cell) return null;
-    if (!cell.f) return cell.v as Val;
+    if (!cell.f || cell.arr) return cell.v as Val;   // array formulas: the file's value
     const k = sheet.name + "|" + r + "|" + c;
     if (this.values.has(k)) return this.values.get(k)!;
     if (this.computing.has(k)) return ERR("#CIRC!");
+    // Every formula on the way to this one is a pile of stack frames. A column where each cell needs the one below
+    // it would run out of stack, so past a limit the outermost cell is put aside until this one has a value.
+    if (this.depth >= MAX_DEPTH) throw new Deferred(sheet, r, c);
     this.computing.add(k);
+    this.depth++;
+    const outer = this.foreign; this.foreign = false;
     let v: Val;
-    try { v = this.evaluateFormula(cell.f, sheet, r, c); } catch { v = VALUE; }
-    this.computing.delete(k);
-    if (isError(v) && (v.e === "#NAME?" || v.e === "#ERROR!") && cell.v !== null && !isError(cell.v)) v = cell.v as Val; // keep cached value for unsupported functions
-    if (cell.arr) v = cell.v as Val; // array formulas: cached value only
+    try { v = this.run(cell.f, sheet, r, c); }
+    catch (e) { if (e instanceof Deferred) throw e; v = VALUE; }
+    finally { this.computing.delete(k); this.depth--; }
+    // Functions we do not have, links to other workbooks, table references: the value the file came with stands
+    if ((this.foreign || (isError(v) && (v.e === "#NAME?" || v.e === "#ERROR!"))) && cell.v !== null) v = cell.v as Val;
+    this.foreign = outer;
     this.values.set(k, v);
     return v;
   }
 
+  /** Evaluate with nothing pending, working through the cells that had to be put aside. */
+  private settle<T>(run: () => T, home: string): T | CellError {
+    const waiting: { key: string; run: () => unknown }[] = [{ key: home, run }];
+    const queued = new Set([home]);
+    for (;;) {
+      const top = waiting[waiting.length - 1];
+      try {
+        const v = top.run();
+        waiting.pop(); queued.delete(top.key);
+        if (!waiting.length) return v as T;
+      } catch (e) {
+        if (!(e instanceof Deferred)) throw e;
+        const k = e.sheet.name + "|" + e.r + "|" + e.c;
+        if (queued.has(k)) { this.values.set(k, ERR("#CIRC!")); if (waiting.length === 1) return ERR("#CIRC!"); while (waiting.length && waiting[waiting.length - 1].key !== k && waiting.length > 1) queued.delete(waiting.pop()!.key); continue; }
+        queued.add(k);
+        waiting.push({ key: k, run: () => this.cellValue(e.sheet, e.r, e.c) });
+      }
+    }
+  }
+
   evaluateFormula(f: string, sheet: Sheet, r: number, c: number): Val {
     if (!this.inRecalc) this.lookupIndex.clear();   // a standalone eval (editing/F9) starts fresh
+    return this.settle(() => this.run(f, sheet, r, c), "*");
+  }
+  private run(f: string, sheet: Sheet, r: number, c: number): Val {
     const ast = parseFormula(f);
-    if (isErrObj(ast)) return ast;
-    const v = this.ev(ast, sheet, r, c);
-    return first(v);
+    if (isErrObj(ast)) { this.foreign = true; return ast; }
+    const v = first(this.ev(ast, sheet, r, c));
+    return typeof v === "number" && !isFinite(v) ? NUM : v;
+  }
+
+  /** Does the workbook need calculating before it is shown? (no stored results, or results that depend on today) */
+  needsCalcOnOpen(): boolean {
+    let need = false;
+    for (const sheet of this.wb.sheets) {
+      const fk = new Set<number>();
+      for (const [k, cell] of sheet.cells) if (cell.f !== undefined) { fk.add(k); if (!need && !cell.arr && (cell.v === null || VOLATILE.test(cell.f))) need = true; }
+      sheet.formulaKeys = fk;
+    }
+    return need;
   }
 
   /** Recalculate every formula cell; returns the number of cells whose cached value changed. */
@@ -292,7 +349,7 @@ export class Engine {
         if (!cell || cell.f === undefined) { sheet.formulaKeys.delete(k); continue; }
         if (cell.arr) continue;
         const r = Math.floor(k / MAXC), c = k % MAXC;
-        const v = this.cellValue(sheet, r, c);
+        const v = this.settle(() => this.cellValue(sheet, r, c), sheet.name + "|" + r + "|" + c);
         if (!sameVal(v, cell.v as Val)) { sheet.cells.set(k, { ...cell, v: v as Value }); changed++; sheet.dirty = true; }
       }
     }
@@ -303,13 +360,14 @@ export class Engine {
   private rangeArr(ref: RefParts, sheet: Sheet): Arr | CellError {
     const sh = this.sheetByName(ref.sheet, sheet);
     if (!sh) return REF;
-    // Unbounded column/row refs: clamp to used area for iteration speed
+    // Everything below and to the right of the data is blank: a range that runs to the edge of the sheet (A:A, or
+    // A1:A1048576 written out) stops there
     const r1 = ref.r1, c1 = ref.c1;
-    const r2 = ref.rowOnly || ref.colOnly ? Math.min(ref.r2, Math.max(sh.maxRow, r1)) : ref.r2;
-    const c2 = ref.colOnly || ref.rowOnly ? Math.min(ref.c2, Math.max(sh.maxCol, c1)) : ref.c2;
+    const r2 = ref.r2 >= MAXR - 1 ? Math.min(ref.r2, Math.max(sh.maxRow, r1)) : ref.r2, c2 = ref.c2 >= MAXC - 1 ? Math.min(ref.c2, Math.max(sh.maxCol, c1)) : ref.c2;
     const self = this;
     const rows = r2 - r1 + 1, cols = c2 - c1 + 1;
-    return { rows, cols, get: (i, j) => (i < 0 || j < 0 || i >= rows || j >= cols ? REF : self.cellValue(sh, r1 + i, c1 + j)) };
+    const full = { rows: ref.r2 - r1 + 1, cols: ref.c2 - c1 + 1 };
+    return { rows, cols, full, get: (i, j) => (i < 0 || j < 0 || i >= full.rows || j >= full.cols ? REF : i >= rows || j >= cols ? null : self.cellValue(sh, r1 + i, c1 + j)) };
   }
   /** Public helpers for functions that work on references (SUBTOTAL, OFFSET, INDIRECT, SUMIF sum_range). */
   sheetFor(name: string | null, current: Sheet): Sheet | null { return this.sheetByName(name, current); }
@@ -334,11 +392,11 @@ export class Engine {
       }
       case "name": {
         if (this.scopes.length) { const bound = this.lookupScope(n.name); if (bound !== undefined) return bound; }
-        const dn = this.wb.definedNames.find((d) => d.name.toLowerCase() === n.name.toLowerCase());
-        if (!dn) return NAME;
-        const ref = parseRef(dn.ref.replace(/^=/, ""));
-        if (!ref) return NAME;
-        return this.ev({ t: "ref", ref }, sheet, r, c);
+        const ast = this.nameAst(n.name, sheet);
+        if (!ast) { this.foreign = true; return NAME; }
+        if (this.nameDepth > 20) return NAME;   // a name defined through itself
+        this.nameDepth++;
+        try { return this.ev(ast, sheet, r, c); } finally { this.nameDepth--; }
       }
       case "array": {
         const rows = n.rows.map((row) => row.map((x) => first(this.ev(x, sheet, r, c))));
@@ -349,6 +407,16 @@ export class Engine {
       case "bin": { const l = this.ev(n.l, sheet, r, c), rr = this.ev(n.r, sheet, r, c); return zipAny(l, rr, (a, b) => this.binary(n.op, a, b)); }
       case "func": return this.call(n.name, n.args, sheet, r, c);
     }
+  }
+
+  private nameDepth = 0;
+  /** What a defined name stands for: a range, a constant or a formula. A sheet's own name comes before the workbook's. */
+  nameAst(name: string, sheet: Sheet): Node | null {
+    const all = this.wb.definedNames.filter((d) => d.name.toLowerCase() === name.toLowerCase());
+    const dn = all.find((d) => d.sheet === sheet) || all.find((d) => !d.sheet) || null;
+    if (!dn) return null;
+    const ast = parseFormula(formulaFromFile(dn.ref.replace(/^=/, "")));
+    return isErrObj(ast) ? null : ast;
   }
 
   private binary(op: string, a: Val, b: Val): Val {
@@ -399,10 +467,18 @@ export class Engine {
       } finally { this.scopes.pop(); }
     }
     const fn = FUNCS[name];
-    if (!fn) { this.unsupported.add(name); return NAME; }
+    if (!fn) { this.unsupported.add(name); this.foreign = true; return NAME; }
     // lazy args for IF-like functions
-    const ctx: Ctx = { eval: (i) => (i < args.length ? this.ev(args[i], sheet, r, c) : undefined), node: (i) => args[i], n: args.length, sheet, r, c, engine: this };
-    try { return fn(ctx); } catch (e) { return e && typeof e === "object" && "e" in (e as any) ? (e as CellError) : VALUE; }
+    const ev = (i: number) => (i < args.length ? this.ev(args[i], sheet, r, c) : undefined);
+    /** A cell passed by reference: SUM(A1) skips text in A1, SUM("x") does not. */
+    const byRef = (n: Node | null | undefined): boolean => !!n && (n.t === "ref" || (n.t === "name" && this.lookupScope(n.name) === undefined && byRef(this.nameAst(n.name, sheet))) || (n.t === "func" && (n.name === "INDEX" || n.name === "OFFSET" || n.name === "INDIRECT")));
+    const ctx: Ctx = {
+      eval: ev, node: (i) => args[i], n: args.length, sheet, r, c, engine: this,
+      arr: (i) => { const v = ev(i) ?? null; return isArr(v) ? v : { rows: 1, cols: 1, get: () => v }; },
+      agg: (i) => { const v = ev(i) ?? null; return isArr(v) || !byRef(args[i]) ? v : { rows: 1, cols: 1, get: () => v }; },
+    };
+    try { const v = fn(ctx); return typeof v === "number" && !isFinite(v) ? NUM : v; }
+    catch (e) { if (e instanceof Deferred) throw e; return e && typeof e === "object" && "e" in (e as any) ? (e as CellError) : VALUE; }
   }
 }
 
@@ -413,31 +489,51 @@ function sameVal(a: Val, b: Val): boolean {
 
 // ---- functions ----------------------------------------------------------------
 
-interface Ctx { eval(i: number): Any | undefined; node(i: number): Node | undefined; n: number; sheet: Sheet; r: number; c: number; engine: Engine; }
+interface Ctx {
+  eval(i: number): Any | undefined; node(i: number): Node | undefined; n: number; sheet: Sheet; r: number; c: number; engine: Engine;
+  /** Argument i as a range, a single value being one cell. */
+  arr(i: number): Arr;
+  /** Argument i for a total: single cells count as ranges, so text in them is skipped. */
+  agg(i: number): Any;
+}
 type Fn = (ctx: Ctx) => Any;
 
-const argVals = (ctx: Ctx, from = 0): Any[] => { const out: Any[] = []; for (let i = from; i < ctx.n; i++) out.push(ctx.eval(i)!); return out; };
-const numsOf = (vals: Any[], includeText = false): number[] | CellError => {
-  const out: number[] = [];
+const argVals = (ctx: Ctx, from = 0): Any[] => { const out: Any[] = []; for (let i = from; i < ctx.n; i++) out.push(ctx.agg(i)); return out; };
+/** Feed every number among the arguments to f; the first error found is returned. */
+const eachNum = (vals: Any[], f: (n: number) => void): CellError | null => {
   for (const v of vals) {
-    if (isArr(v)) { for (const x of iterate(v)) { if (isError(x)) return x; if (typeof x === "number") out.push(x); else if (typeof x === "boolean" && includeText) out.push(x ? 1 : 0); } }
-    else { if (isError(v)) return v; if (typeof v === "number") out.push(v); else if (typeof v === "boolean") out.push(v ? 1 : 0); else if (typeof v === "string") { const n = parseInput(v, locale()).value; if (typeof n === "number") out.push(n); else if (v !== "") return VALUE; } }
+    if (isArr(v)) { for (let i = 0; i < v.rows; i++) for (let j = 0; j < v.cols; j++) { const x = v.get(i, j); if (typeof x === "number") f(x); else if (isError(x)) return x; } }
+    else if (isError(v)) return v;
+    else if (typeof v === "number") f(v);
+    else if (typeof v === "boolean") f(v ? 1 : 0);
+    else if (typeof v === "string") { const n = parseInput(v, locale()).value; if (typeof n === "number") f(n); else if (v !== "") return VALUE; }
   }
-  return out;
+  return null;
 };
+const numsOf = (vals: Any[]): number[] | CellError => { const out: number[] = []; return eachNum(vals, (n) => out.push(n)) || out; };
+/** Size of a range argument as written (A:A has 1048576 rows, however few hold data). */
+const sizeOf = (a: Arr) => a.full ?? { rows: a.rows, cols: a.cols };
 const need = (ctx: Ctx, i: number): Val => first(ctx.eval(i) ?? null);
 const numArg = (ctx: Ctx, i: number, def?: number): number | CellError => { const v = ctx.eval(i); if (v === undefined || v === null) return def !== undefined ? def : 0; return toNum(first(v)); };
 const strArg = (ctx: Ctx, i: number, def = ""): string | CellError => { const v = ctx.eval(i); if (v === undefined) return def; const f = first(v); return isError(f) ? f : toStr(f); };
 const chk = <T>(v: T | CellError, f: (x: T) => Any): Any => (isError(v as any) ? (v as CellError) : f(v as T));
 
+/** Round on the decimal digits, as Excel does: 1.005 is a little less than that in binary, but rounds to 1.01. */
 function round(n: number, d: number, mode: "round" | "up" | "down"): number {
-  const m = Math.pow(10, d);
-  const x = n * m;
-  let r: number;
-  if (mode === "round") r = Math.sign(x) * Math.round(Math.abs(x) + 1e-12);
-  else if (mode === "up") r = Math.sign(x) * Math.ceil(Math.abs(x) - 1e-12);
-  else r = Math.sign(x) * Math.floor(Math.abs(x) + 1e-12);
-  return r / m;
+  d = Math.max(-20, Math.min(20, Math.trunc(d)));
+  const shift = (x: number, by: number) => { const [m, e = "0"] = String(x).split("e"); return Number(m + "e" + (Number(e) + by)); };
+  const x = shift(sig15(Math.abs(n)), d);
+  if (!isFinite(x)) return n;
+  const r = shift(mode === "round" ? Math.round(x) : mode === "up" ? Math.ceil(x) : Math.floor(x), -d);
+  return n < 0 && r ? -r : r;
+}
+/** Nearest multiple of s; the quotient is taken on 15 digits so 0.7/0.1 is 7, not 6.999. */
+const multiple = (x: number, s: number, f: (q: number) => number) => sig15(f(sig15(x / s)) * s);
+/** Turkish Excel stores TEXT's format in its own letters: "gg.aa.yyyy" is dd.mm.yyyy. */
+function englishFormat(f: string): string {
+  if (!/(^|[^\p{L}])(g{1,4}|a{1,5})(?!\p{L})/iu.test(f.replace(/"[^"]*"/g, ""))) return f;
+  const map: Record<string, string> = { g: "d", a: "m", y: "y", s: "h", d: "m", n: "s" };
+  return f.replace(/"[^"]*"|\\.|([gaysdn])\1*/gi, (m, l?: string) => (l ? map[l.toLowerCase()].repeat(m.length) : m));
 }
 
 const dateParts = (serial: number, c?: Ctx) => { const d = serialToDate(Math.floor(serial), !!c?.engine.wb.date1904); return { y: d.getUTCFullYear(), m: d.getUTCMonth(), d: d.getUTCDate(), wd: d.getUTCDay() }; };
@@ -449,57 +545,83 @@ function subtotalOf(code: number, vals: number[], cnta: number): Val {
   const varS = n > 1 ? vals.reduce((a, b) => a + (b - mean) ** 2, 0) / (n - 1) : NaN;
   const varP = n ? vals.reduce((a, b) => a + (b - mean) ** 2, 0) / n : NaN;
   switch (code) {
-    case 1: return n ? mean : DIV0; case 2: return n; case 3: return cnta; case 4: return n ? Math.max(...vals) : 0; case 5: return n ? Math.min(...vals) : 0;
+    case 1: return n ? mean : DIV0; case 2: return n; case 3: return cnta; case 4: return n ? vals.reduce((a, b) => Math.max(a, b)) : 0; case 5: return n ? vals.reduce((a, b) => Math.min(a, b)) : 0;
     case 6: return vals.reduce((a, b) => a * b, 1); case 7: return n > 1 ? Math.sqrt(varS) : DIV0; case 8: return n ? Math.sqrt(varP) : DIV0; case 9: return sum;
     case 10: return n > 1 ? varS : DIV0; case 11: return n ? varP : DIV0;
   }
   return VALUE;
 }
 
-function lookupExact(needle: Val, arr: Arr, mode: number): number {
+/** Position of a value in a row or column. mode: 0 exact, 2 wildcards, -1 / 1 exact or the next smaller / larger. */
+function lookupExact(needle: Val, arr: Arr, mode: number, last = false): number {
   const n = arr.rows === 1 ? arr.cols : arr.rows;
   const get = (i: number) => (arr.rows === 1 ? arr.get(0, i) : arr.get(i, 0));
-  const ns = typeof needle === "string" ? needle.toLowerCase() : needle;
+  const match = mode === 2 && typeof needle === "string" ? wildcard(needle) : null;
+  for (let q = 0; q < n; q++) {
+    const i = last ? n - 1 - q : q;
+    const v = get(i);
+    if (match) { if (typeof v === "string" && match(v)) return i; }
+    else if (typeof v === typeof needle && !isError(v) && (v === null ? needle === null : compare(v, needle) === 0)) return i;
+  }
+  if (mode !== -1 && mode !== 1) return -1;
+  let best = -1;
   for (let i = 0; i < n; i++) {
     const v = get(i);
-    if (mode === 2 && typeof needle === "string") { if (typeof v === "string" && wildcardMatch(needle, v)) return i; continue; }
-    if (typeof v === "string" && typeof ns === "string") { if (v.toLowerCase() === ns) return i; }
-    else if (v === needle) return i;
+    if (typeof v !== typeof needle || isError(v) || v === null) continue;   // a heading above the numbers is not a candidate
+    const cmp = compare(v, needle);
+    if (mode === -1 && cmp < 0 && (best < 0 || compare(v, get(best)) > 0)) best = i;
+    if (mode === 1 && cmp > 0 && (best < 0 || compare(v, get(best)) < 0)) best = i;
   }
-  if (mode === -1 || mode === 1) {
-    // next smaller (-1) or next larger (1)
-    let best = -1;
-    for (let i = 0; i < n; i++) {
-      const v = get(i);
-      if (v === null || isError(v)) continue;
-      const cmp = compare(v, needle);
-      if (mode === -1 && cmp < 0 && (best < 0 || compare(v, get(best)) > 0)) best = i;
-      if (mode === 1 && cmp > 0 && (best < 0 || compare(v, get(best)) < 0)) best = i;
-    }
-    return best;
-  }
-  return -1;
+  return best;
 }
 function lookupApprox(needle: Val, arr: Arr, colIdx: number, byRow: boolean): number {
-  // last value <= needle (assumes sorted ascending)
+  // last value <= needle (assumes sorted ascending); values of another type, such as the heading, are passed over
   const n = byRow ? arr.rows : arr.cols;
   let best = -1;
   for (let i = 0; i < n; i++) {
     const v = byRow ? arr.get(i, colIdx) : arr.get(colIdx, i);
-    if (v === null || isError(v)) continue;
+    if (v === null || isError(v) || typeof v !== typeof needle) continue;
     if (compare(v, needle) <= 0) best = i; else break;
   }
   return best;
 }
+/** Exact match of `v` in one row or column of argument `i`, through the index when the argument is a plain range. */
+function findExact(c: Ctx, i: number, arr: Arr, byRow: boolean, v: Val, last = false): number {
+  const idx = c.engine.exactIndex(c.node(i), arr, c.sheet, byRow, 0, last);
+  if (!idx) return lookupExact(v, byRow ? { rows: arr.rows, cols: 1, get: (r) => arr.get(r, 0) } : { rows: 1, cols: arr.cols, get: (_r, cc) => arr.get(0, cc) }, 0, last);
+  return idx.get(c.engine.keyOf(v)) ?? -1;
+}
+/** XLOOKUP and XMATCH: argument m is the match mode, m + 1 the search mode. */
+function findX(c: Ctx, v: Val, arr: Arr, m: number): number | CellError {
+  const mode = numArg(c, m, 0), search = numArg(c, m + 1, 1);
+  if (isError(mode)) return mode; if (isError(search)) return search;
+  return mode === 0 ? findExact(c, 1, arr, arr.rows !== 1, v, search < 0) : lookupExact(v, arr, mode, search < 0);
+}
+/** VLOOKUP (down the first column) and HLOOKUP (along the first row). */
+function tableLookup(c: Ctx, byRow: boolean): Any {
+  const v = need(c, 0) ?? 0, tbl = c.arr(1), at = numArg(c, 2);
+  if (isError(v)) return v; if (isError(at)) return at;
+  const approx = c.n > 3 ? toBool(need(c, 3)) : true;
+  if (isError(approx)) return approx;
+  const k = Math.trunc(at);
+  if (k < 1) return VALUE; if (k > (byRow ? sizeOf(tbl).cols : sizeOf(tbl).rows)) return REF;
+  const firstLine: Arr = byRow ? { rows: tbl.rows, cols: 1, get: (r) => tbl.get(r, 0) } : { rows: 1, cols: tbl.cols, get: (_r, cc) => tbl.get(0, cc) };
+  const i = approx ? lookupApprox(v, tbl, 0, byRow) : hasWildcard(v) ? lookupExact(v, firstLine, 2) : findExact(c, 1, tbl, byRow, v);
+  return i < 0 ? NA : byRow ? tbl.get(i, k - 1) : tbl.get(k - 1, i);
+}
+const deviation = (a: number[], sample: boolean): number | CellError => { if (a.length < (sample ? 2 : 1)) return DIV0; const m = a.reduce((x, y) => x + y, 0) / a.length; return a.reduce((x, y) => x + (y - m) ** 2, 0) / (a.length - (sample ? 1 : 0)); };
+
+/** Totals skip the subtotals above them, or every group would count twice. */
+const isSubtotal = (f: string | undefined) => !!f && /(SUBTOTAL|ALTTOPLAM|AGGREGATE)\s*\(/i.test(f);
 
 const FUNCS: Record<string, Fn> = {
-  SUM: (c) => chk(numsOf(argVals(c)), (a) => a.reduce((x, y) => x + y, 0)),
-  AVERAGE: (c) => chk(numsOf(argVals(c)), (a) => (a.length ? a.reduce((x, y) => x + y, 0) / a.length : DIV0)),
-  MIN: (c) => chk(numsOf(argVals(c)), (a) => (a.length ? Math.min(...a) : 0)),
-  MAX: (c) => chk(numsOf(argVals(c)), (a) => (a.length ? Math.max(...a) : 0)),
+  SUM: (c) => { let t = 0; return eachNum(argVals(c), (n) => { t += n; }) || t; },
+  AVERAGE: (c) => { let t = 0, k = 0; return eachNum(argVals(c), (n) => { t += n; k++; }) || (k ? t / k : DIV0); },
+  MIN: (c) => { let m = Infinity; return eachNum(argVals(c), (n) => { if (n < m) m = n; }) || (m === Infinity ? 0 : m); },
+  MAX: (c) => { let m = -Infinity; return eachNum(argVals(c), (n) => { if (n > m) m = n; }) || (m === -Infinity ? 0 : m); },
   COUNT: (c) => { let n = 0; for (const v of argVals(c)) for (const x of iterate(v)) if (typeof x === "number") n++; return n; },
   COUNTA: (c) => { let n = 0; for (const v of argVals(c)) for (const x of iterate(v)) if (x !== null && x !== "") n++; return n; },
-  COUNTBLANK: (c) => { let n = 0; for (const v of argVals(c)) for (const x of iterate(v)) if (x === null || x === "") n++; return n; },
+  COUNTBLANK: (c) => { const a = c.arr(0), full = sizeOf(a); let n = full.rows * full.cols - a.rows * a.cols; for (const x of iterate(a)) if (x === null || x === "") n++; return n; },
   PRODUCT: (c) => chk(numsOf(argVals(c)), (a) => a.reduce((x, y) => x * y, 1)),
   ABS: (c) => chk(numArg(c, 0), Math.abs), SQRT: (c) => chk(numArg(c, 0), (x) => (x < 0 ? NUM : Math.sqrt(x))),
   POWER: (c) => chk(numArg(c, 0), (x) => chk(numArg(c, 1), (y) => Math.pow(x, y))),
@@ -508,16 +630,26 @@ const FUNCS: Record<string, Fn> = {
   ROUND: (c) => chk(numArg(c, 0), (x) => chk(numArg(c, 1, 0), (d) => round(x, d, "round"))),
   ROUNDUP: (c) => chk(numArg(c, 0), (x) => chk(numArg(c, 1, 0), (d) => round(x, d, "up"))),
   ROUNDDOWN: (c) => chk(numArg(c, 0), (x) => chk(numArg(c, 1, 0), (d) => round(x, d, "down"))),
-  CEILING: (c) => chk(numArg(c, 0), (x) => chk(numArg(c, 1, 1), (s) => (s === 0 ? 0 : Math.ceil(x / s) * s))),
-  FLOOR: (c) => chk(numArg(c, 0), (x) => chk(numArg(c, 1, 1), (s) => (s === 0 ? DIV0 : Math.floor(x / s) * s))),
+  CEILING: (c) => chk(numArg(c, 0), (x) => chk(numArg(c, 1, 1), (s) => (s === 0 ? 0 : x > 0 && s < 0 ? NUM : multiple(x, s, Math.ceil)))),
+  FLOOR: (c) => chk(numArg(c, 0), (x) => chk(numArg(c, 1, 1), (s) => (s === 0 ? DIV0 : x > 0 && s < 0 ? NUM : multiple(x, s, Math.floor)))),
   EXP: (c) => chk(numArg(c, 0), Math.exp), LN: (c) => chk(numArg(c, 0), (x) => (x <= 0 ? NUM : Math.log(x))), LOG10: (c) => chk(numArg(c, 0), (x) => (x <= 0 ? NUM : Math.log10(x))),
   LOG: (c) => chk(numArg(c, 0), (x) => chk(numArg(c, 1, 10), (b) => (x <= 0 || b <= 0 ? NUM : Math.log(x) / Math.log(b)))),
   PI: () => Math.PI, RAND: () => Math.random(), RANDBETWEEN: (c) => chk(numArg(c, 0), (a) => chk(numArg(c, 1), (b) => Math.floor(Math.random() * (b - a + 1)) + a)),
   SIGN: (c) => chk(numArg(c, 0), Math.sign), EVEN: (c) => chk(numArg(c, 0), (x) => Math.sign(x) * Math.ceil(Math.abs(x) / 2) * 2), ODD: (c) => chk(numArg(c, 0), (x) => { const a = Math.ceil(Math.abs(x)); return Math.sign(x || 1) * (a % 2 ? a : a + 1); }),
-  SUMPRODUCT: (c) => { const arrs = argVals(c); if (!arrs.length) return 0; const a0 = arrs[0]; if (!isArr(a0)) return chk(numsOf(arrs), (a) => a.reduce((x, y) => x * y, 1)); let s = 0; for (let i = 0; i < a0.rows; i++) for (let j = 0; j < a0.cols; j++) { let p = 1; for (const a of arrs) { const v = isArr(a) ? a.get(i, j) : a; p *= typeof v === "number" ? v : 0; } s += p; } return s; },
-  SUMIF: (c) => { const rng = c.eval(0)!, crit = need(c, 1), sumR = c.eval(2); if (!isArr(rng)) return 0; const test = makeCriteria(crit); let s = 0; const sr = c.n > 2 ? (c.engine.anchoredArr(c.node(2), rng.rows, rng.cols, c.sheet) ?? (sumR !== undefined && isArr(sumR) ? sumR : rng)) : rng; for (let i = 0; i < rng.rows; i++) for (let j = 0; j < rng.cols; j++) if (test(rng.get(i, j))) { const v = sr.get(i, j); if (typeof v === "number") s += v; } return s; },
-  AVERAGEIF: (c) => { const rng = c.eval(0)!, crit = need(c, 1), avgR = c.eval(2); if (!isArr(rng)) return DIV0; const test = makeCriteria(crit); let s = 0, n = 0; const sr = c.n > 2 ? (c.engine.anchoredArr(c.node(2), rng.rows, rng.cols, c.sheet) ?? (avgR !== undefined && isArr(avgR) ? avgR : rng)) : rng; for (let i = 0; i < rng.rows; i++) for (let j = 0; j < rng.cols; j++) if (test(rng.get(i, j))) { const v = sr.get(i, j); if (typeof v === "number") { s += v; n++; } } return n ? s / n : DIV0; },
-  COUNTIF: (c) => { const rng = c.eval(0)!, crit = need(c, 1); if (!isArr(rng)) return makeCriteria(crit)(rng) ? 1 : 0; const test = makeCriteria(crit); let n = 0; for (let i = 0; i < rng.rows; i++) for (let j = 0; j < rng.cols; j++) if (test(rng.get(i, j))) n++; return n; },
+  SUMPRODUCT: (c) => {
+    const arrs: Arr[] = []; for (let i = 0; i < c.n; i++) arrs.push(c.arr(i));
+    if (!arrs.length) return VALUE;
+    const f0 = sizeOf(arrs[0]);
+    for (const a of arrs) { const f = sizeOf(a); if (f.rows !== f0.rows || f.cols !== f0.cols) return VALUE; }
+    // past the end of the shortest range there is a blank in every product
+    const rows = Math.min(...arrs.map((a) => a.rows)), cols = Math.min(...arrs.map((a) => a.cols));
+    let s = 0;
+    for (let i = 0; i < rows; i++) for (let j = 0; j < cols; j++) { let p = 1; for (const a of arrs) { const v = a.get(i, j); if (isError(v)) return v; p *= typeof v === "number" ? v : 0; } s += p; }
+    return s;
+  },
+  SUMIF: (c) => { const rng = c.arr(0), test = makeCriteria(need(c, 1)); const from = c.n > 2 ? (c.engine.anchoredArr(c.node(2), rng.rows, rng.cols, c.sheet) ?? c.arr(2)) : rng; let s = 0, n = 0; for (let i = 0; i < rng.rows; i++) for (let j = 0; j < rng.cols; j++) if (test(rng.get(i, j))) { const v = from.get(i, j); if (isError(v)) return v; if (typeof v === "number") { s += v; n++; } } return s; },
+  AVERAGEIF: (c) => { const rng = c.arr(0), test = makeCriteria(need(c, 1)); const from = c.n > 2 ? (c.engine.anchoredArr(c.node(2), rng.rows, rng.cols, c.sheet) ?? c.arr(2)) : rng; let s = 0, n = 0; for (let i = 0; i < rng.rows; i++) for (let j = 0; j < rng.cols; j++) if (test(rng.get(i, j))) { const v = from.get(i, j); if (isError(v)) return v; if (typeof v === "number") { s += v; n++; } } return n ? s / n : DIV0; },
+  COUNTIF: (c) => { const rng = c.arr(0), test = makeCriteria(need(c, 1)); let n = 0; for (let i = 0; i < rng.rows; i++) for (let j = 0; j < rng.cols; j++) if (test(rng.get(i, j))) n++; return n; },
   SUMIFS: (c) => multiIf(c, "sum"), COUNTIFS: (c) => multiIf(c, "count"), AVERAGEIFS: (c) => multiIf(c, "avg"), MAXIFS: (c) => multiIf(c, "max"), MINIFS: (c) => multiIf(c, "min"),
   IF: (c) => { const t = toBool(need(c, 0)); if (isError(t)) return t; return t ? (c.n > 1 ? c.eval(1)! : true) : (c.n > 2 ? c.eval(2)! : false); },
   IFS: (c) => { for (let i = 0; i + 1 < c.n; i += 2) { const t = toBool(need(c, i)); if (isError(t)) return t; if (t) return c.eval(i + 1)!; } return NA; },
@@ -531,18 +663,18 @@ const FUNCS: Record<string, Fn> = {
   LEN: (c) => chk(strArg(c, 0), (s) => s.length), LEFT: (c) => chk(strArg(c, 0), (s) => chk(numArg(c, 1, 1), (n) => s.slice(0, Math.max(0, n)))),
   RIGHT: (c) => chk(strArg(c, 0), (s) => chk(numArg(c, 1, 1), (n) => (n <= 0 ? "" : s.slice(-n)))),
   MID: (c) => chk(strArg(c, 0), (s) => chk(numArg(c, 1), (st) => chk(numArg(c, 2), (n) => (st < 1 || n < 0 ? VALUE : s.substr(st - 1, n))))),
-  TRIM: (c) => chk(strArg(c, 0), (s) => s.trim().replace(/\s+/g, " ")), UPPER: (c) => chk(strArg(c, 0), (s) => s.toLocaleUpperCase(locale().id === "tr" ? "tr" : "en")), LOWER: (c) => chk(strArg(c, 0), (s) => s.toLocaleLowerCase(locale().id === "tr" ? "tr" : "en")),
-  PROPER: (c) => chk(strArg(c, 0), (s) => s.toLowerCase().replace(/(^|[^\p{L}])(\p{L})/gu, (_m, a, b) => a + b.toUpperCase())),
+  TRIM: (c) => chk(strArg(c, 0), (s) => s.replace(/ +/g, " ").replace(/^ | $/g, "")), UPPER: (c) => chk(strArg(c, 0), (s) => s.toLocaleUpperCase(locale().id === "tr" ? "tr" : "en")), LOWER: (c) => chk(strArg(c, 0), (s) => s.toLocaleLowerCase(locale().id === "tr" ? "tr" : "en")),
+  PROPER: (c) => chk(strArg(c, 0), (s) => { const l = locale().id === "tr" ? "tr" : "en"; return s.toLocaleLowerCase(l).replace(/(^|[^\p{L}])(\p{L})/gu, (_m, a, b) => a + b.toLocaleUpperCase(l)); }),
   CONCAT: (c) => { let s = ""; for (const v of argVals(c)) for (const x of iterate(v)) { if (isError(x)) return x; s += toStr(x); } return s; },
   CONCATENATE: (c) => { let s = ""; for (const v of argVals(c)) { const x = first(v); if (isError(x)) return x; s += toStr(x); } return s; },
   TEXTJOIN: (c) => { const d = strArg(c, 0); if (isError(d)) return d; const skip = toBool(need(c, 1)); const parts: string[] = []; for (const v of argVals(c, 2)) for (const x of iterate(v)) { if (isError(x)) return x; if (skip === true && (x === null || x === "")) continue; parts.push(toStr(x)); } return parts.join(d); },
-  SUBSTITUTE: (c) => chk(strArg(c, 0), (s) => chk(strArg(c, 1), (o) => chk(strArg(c, 2), (n) => { const inst = c.n > 3 ? numArg(c, 3) : null; if (inst !== null && !isError(inst)) { let idx = -1; for (let k = 0; k < inst; k++) { idx = s.indexOf(o, idx + 1); if (idx < 0) return s; } return s.slice(0, idx) + n + s.slice(idx + o.length); } return o ? s.split(o).join(n) : s; }))),
+  SUBSTITUTE: (c) => chk(strArg(c, 0), (s) => chk(strArg(c, 1), (o) => chk(strArg(c, 2), (n) => { const inst = c.n > 3 ? numArg(c, 3) : null; if (inst !== null && !isError(inst)) { if (!o) return s; let idx = -o.length; for (let k = 0; k < inst; k++) { idx = s.indexOf(o, idx + o.length); if (idx < 0) return s; } return s.slice(0, idx) + n + s.slice(idx + o.length); } return o ? s.split(o).join(n) : s; }))),
   REPLACE: (c) => chk(strArg(c, 0), (s) => chk(numArg(c, 1), (st) => chk(numArg(c, 2), (n) => chk(strArg(c, 3), (nw) => s.slice(0, st - 1) + nw + s.slice(st - 1 + n))))),
   FIND: (c) => chk(strArg(c, 0), (f) => chk(strArg(c, 1), (s) => chk(numArg(c, 2, 1), (st) => { const i = s.indexOf(f, st - 1); return i < 0 ? VALUE : i + 1; }))),
-  SEARCH: (c) => chk(strArg(c, 0), (f) => chk(strArg(c, 1), (s) => chk(numArg(c, 2, 1), (st) => { const re = new RegExp(f.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, "."), "i"); const m = re.exec(s.slice(st - 1)); return m ? m.index + st : VALUE; }))),
+  SEARCH: (c) => chk(strArg(c, 0), (f) => chk(strArg(c, 1), (s) => chk(numArg(c, 2, 1), (st) => { if (st < 1) return VALUE; const m = new RegExp(wildcardSource(lower(f)), "s").exec(lower(s).slice(st - 1)); return m ? m.index + st : VALUE; }))),
   EXACT: (c) => chk(strArg(c, 0), (a) => chk(strArg(c, 1), (b) => a === b)), REPT: (c) => chk(strArg(c, 0), (s) => chk(numArg(c, 1), (n) => s.repeat(Math.max(0, n)))),
   CHAR: (c) => chk(numArg(c, 0), (n) => String.fromCharCode(n)), CODE: (c) => chk(strArg(c, 0), (s) => (s ? s.charCodeAt(0) : VALUE)), CLEAN: (c) => chk(strArg(c, 0), (s) => s.replace(/[\x00-\x1f]/g, "")),
-  TEXT: (c) => { const v = need(c, 0); const f = strArg(c, 1); if (isError(f)) return f; if (isError(v)) return v; return formatValue(v as Value, f).text; },
+  TEXT: (c) => { const v = need(c, 0); const f = strArg(c, 1); if (isError(f)) return f; if (isError(v)) return v; return formatValue(v as Value, locale().id === "tr" ? englishFormat(f) : f, !!c.engine.wb.date1904).text; },
   VALUE: (c) => chk(strArg(c, 0), (s) => { const p = parseInput(s, locale()); return typeof p.value === "number" ? p.value : VALUE; }),
   NUMBERVALUE: (c) => chk(strArg(c, 0), (s) => { const p = parseInput(s, locale()); return typeof p.value === "number" ? p.value : VALUE; }),
   T: (c) => { const v = need(c, 0); return typeof v === "string" ? v : ""; },
@@ -556,60 +688,79 @@ const FUNCS: Record<string, Fn> = {
   EDATE: (c) => chk(numArg(c, 0), (s) => chk(numArg(c, 1), (m) => { const p = dateParts(s, c); const d = new Date(Date.UTC(p.y, p.m + m, 1)); const last = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 0)).getUTCDate(); return makeDate(d.getUTCFullYear(), d.getUTCMonth(), Math.min(p.d, last), c); })),
   EOMONTH: (c) => chk(numArg(c, 0), (s) => chk(numArg(c, 1), (m) => { const p = dateParts(s, c); const d = new Date(Date.UTC(p.y, p.m + m + 1, 0)); return makeDate(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), c); })),
   DATEVALUE: (c) => chk(strArg(c, 0), (s) => { const p = parseInput(s, locale()); return typeof p.value === "number" ? Math.floor(p.value) : VALUE; }),
-  DATEDIF: (c) => chk(numArg(c, 0), (a) => chk(numArg(c, 1), (b) => chk(strArg(c, 2), (u) => { const pa = dateParts(a, c), pb = dateParts(b, c); if (b < a) return NUM; const U = u.toUpperCase(); if (U === "D") return Math.floor(b) - Math.floor(a); let months = (pb.y - pa.y) * 12 + (pb.m - pa.m); if (pb.d < pa.d) months--; if (U === "M") return months; if (U === "Y") return Math.floor(months / 12); if (U === "YM") return months % 12; return VALUE; }))),
+  DATEDIF: (c) => chk(numArg(c, 0), (a) => chk(numArg(c, 1), (b) => chk(strArg(c, 2), (u) => { const pa = dateParts(a, c), pb = dateParts(b, c); if (b < a) return NUM; const U = u.toUpperCase(); if (U === "D") return Math.floor(b) - Math.floor(a); let months = (pb.y - pa.y) * 12 + (pb.m - pa.m); if (pb.d < pa.d) months--; if (U === "M") return months; if (U === "Y") return Math.floor(months / 12); if (U === "YM") return months % 12; if (U === "MD") return pb.d >= pa.d ? pb.d - pa.d : pb.d - pa.d + new Date(Date.UTC(pb.y, pb.m, 0)).getUTCDate(); if (U === "YD") { const at = (y: number) => makeDate(y, pa.m, pa.d, c); return Math.floor(b) - (at(pb.y) <= Math.floor(b) ? at(pb.y) : at(pb.y - 1)); } return NUM; }))),
   NETWORKDAYS: (c) => chk(numArg(c, 0), (a) => chk(numArg(c, 1), (b) => { const hol = holidaySet(c, 2); let n = 0; const lo = Math.floor(Math.min(a, b)), hi = Math.floor(Math.max(a, b)); for (let s = lo; s <= hi; s++) { const wd = dateParts(s, c).wd; if (wd !== 0 && wd !== 6 && !hol.has(s)) n++; } return a <= b ? n : -n; })),
   WORKDAY: (c) => chk(numArg(c, 0), (a) => chk(numArg(c, 1), (days) => { const hol = holidaySet(c, 2); let s = Math.floor(a); const step = days < 0 ? -1 : 1; let left = Math.abs(Math.trunc(days)); while (left > 0) { s += step; const wd = dateParts(s, c).wd; if (wd !== 0 && wd !== 6 && !hol.has(s)) left--; } return s; })),
-  VLOOKUP: (c) => { const v = need(c, 0), tbl = c.eval(1)!, col = numArg(c, 2); if (isError(col)) return col; if (!isArr(tbl)) return NA; const approx = c.n > 3 ? toBool(need(c, 3)) : true; if (col < 1 || col > tbl.cols) return REF; const i = approx === true ? lookupApprox(v, tbl, 0, true) : (() => { const idx = c.engine.exactIndex(c.node(1), tbl, c.sheet, true, 0); if (!idx) return lookupExact(v, { rows: tbl.rows, cols: 1, get: (r) => tbl.get(r, 0) }, 0); const k = c.engine.keyOf(v); return idx.has(k) ? idx.get(k)! : -1; })(); return i < 0 ? NA : tbl.get(i, col - 1); },
-  HLOOKUP: (c) => { const v = need(c, 0), tbl = c.eval(1)!, row = numArg(c, 2); if (isError(row)) return row; if (!isArr(tbl)) return NA; const approx = c.n > 3 ? toBool(need(c, 3)) : true; if (row < 1 || row > tbl.rows) return REF; const i = approx === true ? lookupApprox(v, tbl, 0, false) : (() => { const idx = c.engine.exactIndex(c.node(1), tbl, c.sheet, false, 0); if (!idx) return lookupExact(v, { rows: 1, cols: tbl.cols, get: (_r, cc) => tbl.get(0, cc) }, 0); const k = c.engine.keyOf(v); return idx.has(k) ? idx.get(k)! : -1; })(); return i < 0 ? NA : tbl.get(row - 1, i); },
-  XLOOKUP: (c) => { const v = need(c, 0), la = c.eval(1)!, ra = c.eval(2)!; if (!isArr(la) || !isArr(ra)) return NA; const mode = c.n > 4 ? numArg(c, 4, 0) : 0; if (isError(mode)) return mode; const i = mode === 0 ? (() => { const idx = c.engine.exactIndex(c.node(1), la, c.sheet, la.rows !== 1, 0); if (!idx) return lookupExact(v, la, 0); const k = c.engine.keyOf(v); return idx.has(k) ? idx.get(k)! : -1; })() : lookupExact(v, la, mode); if (i < 0) return c.n > 3 && c.eval(3) !== undefined && first(c.eval(3)!) !== null ? c.eval(3)! : NA; if (la.rows === 1 && la.cols > 1) { if (ra.rows > 1 && ra.cols === la.cols) return { rows: ra.rows, cols: 1, get: (r) => ra.get(r, i) }; return ra.get(0, Math.min(i, ra.cols - 1)); } if (ra.cols > 1) return { rows: 1, cols: ra.cols, get: (_r, cc) => ra.get(i, cc) }; return ra.get(Math.min(i, ra.rows - 1), 0); },
-  INDEX: (c) => { const arr = c.eval(0)!; const r = numArg(c, 1, 0); if (isError(r)) return r; const cc = numArg(c, 2, 0); if (isError(cc)) return cc; if (r < 0 || cc < 0) return VALUE; if (!isArr(arr)) return r <= 1 && cc <= 1 ? arr : REF; if (r === 0 && cc === 0) return arr; if (r === 0) { if (cc > arr.cols) return REF; return { rows: arr.rows, cols: 1, get: (i) => arr.get(i, cc - 1) }; } if (cc === 0) { if (arr.rows === 1) return r > arr.cols ? REF : arr.get(0, r - 1); if (arr.cols === 1) return r > arr.rows ? REF : arr.get(r - 1, 0); if (r > arr.rows) return REF; return { rows: 1, cols: arr.cols, get: (_i, j) => arr.get(r - 1, j) }; } if (r > arr.rows || cc > arr.cols) return REF; return arr.get(r - 1, cc - 1); },
-  MATCH: (c) => { const v = need(c, 0), arr = c.eval(1)!, type = numArg(c, 2, 1); if (isError(type)) return type; if (!isArr(arr)) return NA; const i = type === 0 ? ((/[*?]/.test(String(v)) && typeof v === "string") ? lookupExact(v, arr, 2) : (() => { const idx = c.engine.exactIndex(c.node(1), arr, c.sheet, arr.rows !== 1, 0); if (!idx) return lookupExact(v, arr, 0); const k = c.engine.keyOf(v); return idx.has(k) ? idx.get(k)! : -1; })()) : type > 0 ? lookupApprox(v, arr, 0, arr.rows > 1) : lookupExact(v, arr, 1); return i < 0 ? NA : i + 1; },
+  VLOOKUP: (c) => tableLookup(c, true),
+  HLOOKUP: (c) => tableLookup(c, false),
+  XLOOKUP: (c) => {
+    const v = need(c, 0), la = c.arr(1), ra = c.arr(2);
+    if (isError(v)) return v;
+    const i = findX(c, v, la, 4);
+    if (isError(i)) return i;
+    if (i < 0) { const none = c.n > 3 ? c.eval(3) : undefined; return none !== undefined && first(none) !== null ? none : NA; }
+    if (la.rows === 1 && la.cols > 1) { if (ra.rows > 1 && sizeOf(ra).cols === sizeOf(la).cols) return { rows: ra.rows, cols: 1, get: (r) => ra.get(r, i) }; return ra.get(0, i); }
+    if (ra.cols > 1) return { rows: 1, cols: ra.cols, get: (_r, cc) => ra.get(i, cc) };
+    return ra.get(i, 0);
+  },
+  INDEX: (c) => {
+    const arr = c.eval(0)!, r = numArg(c, 1, 0), cc = numArg(c, 2, 0);
+    if (isError(r)) return r; if (isError(cc)) return cc;
+    if (r < 0 || cc < 0) return VALUE;
+    if (!isArr(arr)) return r <= 1 && cc <= 1 ? arr : REF;
+    const f = sizeOf(arr), row = Math.trunc(r), col = Math.trunc(cc);
+    if (!row && !col) return arr;
+    if (!row) return col > f.cols ? REF : { rows: arr.rows, cols: 1, get: (i) => arr.get(i, col - 1) };
+    if (!col) { if (f.rows === 1) return row > f.cols ? REF : arr.get(0, row - 1); if (row > f.rows) return REF; return f.cols === 1 ? arr.get(row - 1, 0) : { rows: 1, cols: arr.cols, get: (_i, j) => arr.get(row - 1, j) }; }
+    return row > f.rows || col > f.cols ? REF : arr.get(row - 1, col - 1);
+  },
+  MATCH: (c) => { const v = need(c, 0) ?? 0, arr = c.arr(1), type = numArg(c, 2, 1); if (isError(v)) return v; if (isError(type)) return type; const i = type === 0 ? (hasWildcard(v) ? lookupExact(v, arr, 2) : findExact(c, 1, arr, arr.rows !== 1, v)) : type > 0 ? lookupApprox(v, arr, 0, arr.rows > 1) : lookupExact(v, arr, 1); return i < 0 ? NA : i + 1; },
   CHOOSE: (c) => chk(numArg(c, 0), (i) => (i >= 1 && i < c.n ? c.eval(i)! : VALUE)),
   ROW: (c) => { const nd = c.node(0); if (!nd) return c.r + 1; if (nd.t !== "ref") return VALUE; const rf = nd.ref; return rf.r1 === rf.r2 ? rf.r1 + 1 : { rows: rf.r2 - rf.r1 + 1, cols: 1, get: (i) => rf.r1 + 1 + i }; },
   COLUMN: (c) => { const nd = c.node(0); if (!nd) return c.c + 1; if (nd.t !== "ref") return VALUE; const rf = nd.ref; return rf.c1 === rf.c2 ? rf.c1 + 1 : { rows: 1, cols: rf.c2 - rf.c1 + 1, get: (_i, j) => rf.c1 + 1 + j }; },
-  ROWS: (c) => { const a = c.eval(0)!; return isArr(a) ? a.rows : 1; }, COLUMNS: (c) => { const a = c.eval(0)!; return isArr(a) ? a.cols : 1; },
+  ROWS: (c) => sizeOf(c.arr(0)).rows, COLUMNS: (c) => sizeOf(c.arr(0)).cols,
   LARGE: (c) => { const a = numsOf([c.eval(0)!]); if (isErrObj(a)) return a; const k = numArg(c, 1); if (isError(k)) return k; const s = [...a].sort((x, y) => y - x); return k >= 1 && k <= s.length ? s[k - 1] : NUM; },
   SMALL: (c) => { const a = numsOf([c.eval(0)!]); if (isErrObj(a)) return a; const k = numArg(c, 1); if (isError(k)) return k; const s = [...a].sort((x, y) => x - y); return k >= 1 && k <= s.length ? s[k - 1] : NUM; },
   MEDIAN: (c) => chk(numsOf(argVals(c)), (a) => { if (!a.length) return NUM; const s = [...a].sort((x, y) => x - y); const m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; }),
-  STDEV: (c) => chk(numsOf(argVals(c)), (a) => { if (a.length < 2) return DIV0; const m = a.reduce((x, y) => x + y, 0) / a.length; return Math.sqrt(a.reduce((x, y) => x + (y - m) ** 2, 0) / (a.length - 1)); }),
-  "STDEV.S": (c) => FUNCS.STDEV(c), "STDEV.P": (c) => chk(numsOf(argVals(c)), (a) => { if (!a.length) return DIV0; const m = a.reduce((x, y) => x + y, 0) / a.length; return Math.sqrt(a.reduce((x, y) => x + (y - m) ** 2, 0) / a.length); }),
+  STDEV: (c) => chk(numsOf(argVals(c)), (a) => chk(deviation(a, true), Math.sqrt)), STDEVP: (c) => chk(numsOf(argVals(c)), (a) => chk(deviation(a, false), Math.sqrt)),
+  "STDEV.S": (c) => FUNCS.STDEV(c), "STDEV.P": (c) => FUNCS.STDEVP(c),
+  VAR: (c) => chk(numsOf(argVals(c)), (a) => deviation(a, true)), VARP: (c) => chk(numsOf(argVals(c)), (a) => deviation(a, false)), "VAR.S": (c) => FUNCS.VAR(c), "VAR.P": (c) => FUNCS.VARP(c),
   RANK: (c) => chk(numArg(c, 0), (v) => { const a = numsOf([c.eval(1)!]); if (isErrObj(a)) return a; const desc = c.n > 2 ? numArg(c, 2, 0) === 0 : true; const s = [...a].sort((x, y) => (desc ? y - x : x - y)); const i = s.indexOf(v); return i < 0 ? NA : i + 1; }),
+  "RANK.EQ": (c) => FUNCS.RANK(c),
   UNIQUE: (c) => { const a = c.eval(0)!; if (!isArr(a)) return a; const seen = new Set<string>(); const rows: Val[][] = []; for (let i = 0; i < a.rows; i++) { const row: Val[] = []; for (let j = 0; j < a.cols; j++) row.push(a.get(i, j)); const k = JSON.stringify(row); if (!seen.has(k)) { seen.add(k); rows.push(row); } } return { rows: rows.length, cols: a.cols, get: (i, j) => rows[i]?.[j] ?? null }; },
   COUNTUNIQUE: (c) => { const seen = new Set<string>(); for (const v of argVals(c)) for (const x of iterate(v)) if (x !== null && x !== "") seen.add(typeof x === "string" ? x.toLowerCase() : JSON.stringify(x)); return seen.size; },
-  ISFORMULA: (c) => { void c; return false; },
+  ISFORMULA: (c) => { const nd = c.node(0); if (!nd || nd.t !== "ref") return VALUE; return c.engine.sheetFor(nd.ref.sheet, c.sheet)?.cells.get(key(nd.ref.r1, nd.ref.c1))?.f !== undefined; },
   HYPERLINK: (c) => (c.n > 1 ? c.eval(1)! : c.eval(0)!),
   TRANSPOSE: (c) => { const a = c.eval(0)!; if (!isArr(a)) return a; return { rows: a.cols, cols: a.rows, get: (i, j) => a.get(j, i) }; },
   ARRAYFORMULA: (c) => c.eval(0)!,
   SPLIT: (c) => chk(strArg(c, 0), (s) => chk(strArg(c, 1, ","), (d) => { const parts = s.split(d); return { rows: 1, cols: parts.length, get: (_i, j) => parts[j] ?? null }; })),
   LET: (c) => c.eval(c.n - 1)!,
-  SUBTOTAL: (c) => { const fn = numArg(c, 0); if (isError(fn)) return fn; const ignoreHidden = fn > 100; const code = fn > 100 ? fn - 100 : fn; const vals: number[] = []; let cnta = 0; for (let i = 1; i < c.n; i++) { const nd = c.node(i); if (nd && nd.t === "ref") { const sh = c.engine.sheetFor(nd.ref.sheet, c.sheet); if (!sh) return REF; const r2 = Math.min(nd.ref.r2, Math.max(sh.maxRow, nd.ref.r1)), c2 = Math.min(nd.ref.c2, Math.max(sh.maxCol, nd.ref.c1)); for (let r = nd.ref.r1; r <= r2; r++) { if (sh.hiddenRowsByFilter.has(r) || (ignoreHidden && sh.rows.get(r)?.hidden)) continue; for (let cc = nd.ref.c1; cc <= c2; cc++) { const x = c.engine.cellValue(sh, r, cc); if (isError(x)) return x; if (x !== null && x !== "") cnta++; if (typeof x === "number") vals.push(x); } } } else { const v = c.eval(i)!; for (const x of iterate(v)) { if (isError(x)) return x; if (x !== null && x !== "") cnta++; if (typeof x === "number") vals.push(x); } } } return subtotalOf(code, vals, cnta); },
+  SUBTOTAL: (c) => { const fn = numArg(c, 0); if (isError(fn)) return fn; const ignoreHidden = fn > 100; const code = fn > 100 ? fn - 100 : fn; const vals: number[] = []; let cnta = 0; for (let i = 1; i < c.n; i++) { const nd = c.node(i); if (nd && nd.t === "ref") { const sh = c.engine.sheetFor(nd.ref.sheet, c.sheet); if (!sh) return REF; const r2 = Math.min(nd.ref.r2, Math.max(sh.maxRow, nd.ref.r1)), c2 = Math.min(nd.ref.c2, Math.max(sh.maxCol, nd.ref.c1)); for (let r = nd.ref.r1; r <= r2; r++) { if (sh.hiddenRowsByFilter.has(r) || (ignoreHidden && sh.rows.get(r)?.hidden)) continue; for (let cc = nd.ref.c1; cc <= c2; cc++) { if (isSubtotal(sh.cells.get(key(r, cc))?.f)) continue; const x = c.engine.cellValue(sh, r, cc); if (isError(x)) return x; if (x !== null && x !== "") cnta++; if (typeof x === "number") vals.push(x); } } } else { const v = c.eval(i)!; for (const x of iterate(v)) { if (isError(x)) return x; if (x !== null && x !== "") cnta++; if (typeof x === "number") vals.push(x); } } } return subtotalOf(code, vals, cnta); },
   OFFSET: (c) => { const nd = c.node(0); if (!nd || nd.t !== "ref") return VALUE; const dr = numArg(c, 1, 0), dc = numArg(c, 2, 0); if (isError(dr)) return dr; if (isError(dc)) return dc; const rf = nd.ref; const hv = c.eval(3), wv = c.eval(4); const h = hv !== undefined && first(hv) !== null ? toNum(first(hv)) : rf.r2 - rf.r1 + 1; const w = wv !== undefined && first(wv) !== null ? toNum(first(wv)) : rf.c2 - rf.c1 + 1; if (isError(h)) return h; if (isError(w)) return w; const r1 = rf.r1 + Math.trunc(dr), c1 = rf.c1 + Math.trunc(dc); if (r1 < 0 || c1 < 0 || h < 1 || w < 1 || r1 + h > MAXR || c1 + w > MAXC) return REF; const sh = c.engine.sheetFor(rf.sheet, c.sheet); if (!sh) return REF; if (h === 1 && w === 1) return c.engine.cellValue(sh, r1, c1); return { rows: h, cols: w, get: (i, j) => c.engine.cellValue(sh, r1 + i, c1 + j) }; },
   INDIRECT: (c) => chk(strArg(c, 0), (s) => { const rf = parseRef(s.trim().replace(/\$/g, "")); if (!rf) return REF; const sh = c.engine.sheetFor(rf.sheet, c.sheet); if (!sh) return REF; if (!rf.isRange) return c.engine.cellValue(sh, rf.r1, rf.c1); return c.engine.rangeOf(rf, c.sheet); }),
   SWITCH: (c) => { const v = need(c, 0); for (let i = 1; i + 1 < c.n; i += 2) { const k = need(c, i); if (typeof v === typeof k && compare(v, k) === 0) return c.eval(i + 1)!; } return c.n % 2 === 0 ? c.eval(c.n - 1)! : NA; },
   ISERR: (c) => { const v = need(c, 0); return isError(v) && v.e !== "#N/A"; },
-  XMATCH: (c) => FUNCS.MATCH({ ...c, n: Math.min(c.n, 3), eval: (i) => (i === 2 ? (c.eval(2) === undefined ? 0 : c.eval(2)) : c.eval(i)) }),
+  XMATCH: (c) => { const v = need(c, 0); if (isError(v)) return v; const i = findX(c, v, c.arr(1), 2); return isError(i) ? i : i < 0 ? NA : i + 1; },
   SEQUENCE: (c) => chk(numArg(c, 0), (rows) => chk(numArg(c, 1, 1), (cols) => chk(numArg(c, 2, 1), (start) => chk(numArg(c, 3, 1), (step) => ({ rows: Math.max(1, rows), cols: Math.max(1, cols), get: (i, j) => start + (i * Math.max(1, cols) + j) * step }))))),
 };
-// Turkish aliases for the most common functions
-Object.assign(FUNCS, { TOPLA: FUNCS.SUM, ORTALAMA: FUNCS.AVERAGE, EĞER: FUNCS.IF, EGER: FUNCS.IF, DÜŞEYARA: FUNCS.VLOOKUP, DUSEYARA: FUNCS.VLOOKUP, YATAYARA: FUNCS.HLOOKUP, BİRLEŞTİR: FUNCS.CONCATENATE, BIRLESTIR: FUNCS.CONCATENATE, SOLDAN: FUNCS.LEFT, SAĞDAN: FUNCS.RIGHT, SAGDAN: FUNCS.RIGHT, UZUNLUK: FUNCS.LEN, YUVARLA: FUNCS.ROUND, EĞERSAY: FUNCS.COUNTIF, EGERSAY: FUNCS.COUNTIF, ETOPLA: FUNCS.SUMIF, ÇOKETOPLA: FUNCS.SUMIFS, COKETOPLA: FUNCS.SUMIFS, ÇOKEĞERSAY: FUNCS.COUNTIFS, BUGÜN: FUNCS.TODAY, BUGUN: FUNCS.TODAY, ŞİMDİ: FUNCS.NOW, SIMDI: FUNCS.NOW, TARİH: FUNCS.DATE, TARIH: FUNCS.DATE, YIL: FUNCS.YEAR, AY: FUNCS.MONTH, GÜN: FUNCS.DAY, GUN: FUNCS.DAY, MİN: FUNCS.MIN, MAK: FUNCS.MAX, BAĞ_DEĞ_SAY: FUNCS.COUNT, BAĞ_DEĞ_DOLU_SAY: FUNCS.COUNTA, İNDİS: FUNCS.INDEX, INDIS: FUNCS.INDEX, KAÇINCI: FUNCS.MATCH, KACINCI: FUNCS.MATCH, EĞERHATA: FUNCS.IFERROR, EGERHATA: FUNCS.IFERROR, VE: FUNCS.AND, YADA: FUNCS.OR, DEĞİL: FUNCS.NOT, METNEÇEVİR: FUNCS.TEXT, KIRP: FUNCS.TRIM, BÜYÜKHARF: FUNCS.UPPER, KÜÇÜKHARF: FUNCS.LOWER, PARÇAAL: FUNCS.MID, MBUL: FUNCS.FIND, BUL: FUNCS.FIND, YERİNEKOY: FUNCS.SUBSTITUTE, ÇAPRAZARA: FUNCS.XLOOKUP, CAPRAZARA: FUNCS.XLOOKUP, ÇOKETOPLA2: FUNCS.SUMIFS });
-
 function multiIf(c: Ctx, kind: "sum" | "count" | "avg" | "max" | "min"): Any {
   const start = kind === "count" ? 0 : 1;
-  const target = kind === "count" ? null : c.eval(0)!;
-  if (target !== null && !isArr(target)) return VALUE;
+  const target = kind === "count" ? null : c.arr(0);
   const pairs: { rng: Arr; test: (v: Val) => boolean }[] = [];
-  for (let i = start; i + 1 < c.n; i += 2) { const rng = c.eval(i)!; if (!isArr(rng)) return VALUE; pairs.push({ rng, test: makeCriteria(need(c, i + 1)) }); }
+  for (let i = start; i + 1 < c.n; i += 2) pairs.push({ rng: c.arr(i), test: makeCriteria(need(c, i + 1)) });
   if (!pairs.length) return VALUE;
-  const rows = pairs[0].rng.rows, cols = pairs[0].rng.cols;
-  for (const p of pairs) if (p.rng.rows !== rows || p.rng.cols !== cols) return VALUE;
-  if (target && ((target as Arr).rows !== rows || (target as Arr).cols !== cols)) return VALUE;
+  // Sizes are compared as written; the ranges may have been cut to different amounts of data
+  const full = sizeOf(pairs[0].rng);
+  for (const a of [...pairs.map((p) => p.rng), ...(target ? [target] : [])]) { const f = sizeOf(a); if (f.rows !== full.rows || f.cols !== full.cols) return VALUE; }
+  const rows = Math.max(...pairs.map((p) => p.rng.rows)), cols = Math.max(...pairs.map((p) => p.rng.cols));
   let s = 0, n = 0, mx = -Infinity, mn = Infinity;
   for (let i = 0; i < rows; i++) for (let j = 0; j < cols; j++) {
     let ok = true;
     for (const p of pairs) if (!p.test(p.rng.get(i, j))) { ok = false; break; }
     if (!ok) continue;
     if (kind === "count") { n++; continue; }
-    const v = (target as Arr).get(i, j);
+    const v = target!.get(i, j);
+    if (isError(v)) return v;
     if (typeof v !== "number") continue;
     s += v; n++; mx = Math.max(mx, v); mn = Math.min(mn, v);
   }
@@ -620,6 +771,6 @@ function multiIf(c: Ctx, kind: "sum" | "count" | "avg" | "max" | "min"): Any {
   return n ? mn : 0;
 }
 
-export const FUNCTION_NAMES = Object.keys(FUNCS).filter((k) => /^[A-ZÇĞİÖŞÜ][A-Z0-9._ÇĞİÖŞÜ]*$/.test(k)).sort();
+export const FUNCTION_NAMES = [...Object.keys(FUNCS), ...Object.keys(TURKISH_FUNCTIONS).filter((k) => !FUNCS[k] && FUNCS[functionName(k)])].sort();
 export type { Node };
 export { toStr as valueToText };

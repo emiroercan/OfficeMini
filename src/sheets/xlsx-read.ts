@@ -1,12 +1,12 @@
 // .xlsx reader: workbook, shared strings, styles, theme, worksheets. Unknown
 // worksheet children are kept as raw XML for a faithful round trip.
 import { Package, parseRels, resolveTarget, Relationship } from "../docx/zip";
-import { parseXml, children, child, serialize, rootNamespaceDecls, attr as xattr } from "../docx/xml";
+import { parseXml, children, child, serialize, rootNamespaceDecls, escapeXml, attr as xattr } from "../docx/xml";
 import {
   Workbook, Sheet, Styles, Xf, Font, Fill, Border, BorderSide, Color, Alignment, DefinedName, RawBlock, Cell, Value,
   newSheet, key, colIndex, updateExtent, parseRef, DEFAULT_FONT,
 } from "./model";
-import { shiftFormula } from "./formula/tokens";
+import { shiftFormula, formulaFromFile } from "./formula/tokens";
 import { dateToSerial } from "./numfmt";
 
 const NS_SS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
@@ -27,6 +27,11 @@ const kids = (el: Element | null | undefined, name?: string) => children(el, NS_
 const kid = (el: Element | null | undefined, name: string) => child(el, NS_SS, name);
 
 let sstRawRef: string[] = [];
+
+/** Excel writes characters XML cannot hold as _x000D_, and a literal "_x000D_" as _x005F_x000D_. */
+export function decodeText(s: string): string {
+  return s.includes("_x") ? s.replace(/_x([0-9A-Fa-f]{4})_/g, (_m, h) => String.fromCharCode(parseInt(h, 16))) : s;
+}
 
 export function emptyStyles(): Styles {
   return {
@@ -167,9 +172,9 @@ function parseSharedStrings(xml: string | undefined, decls?: Map<string, string>
     let rich = false;
     for (const c of kids(si)) {
       if (c.localName === "t") text += c.textContent || "";
-      else if (c.localName === "r") { rich = true; for (const t of kids(c, "t")) text += t.textContent || ""; }
+      else { rich = true; if (c.localName === "r") for (const t of kids(c, "t")) text += t.textContent || ""; }   // runs, or the reading of Japanese text
     }
-    sst.push(text);
+    sst.push(decodeText(text));
     sstRaw.push(rich ? serialize(si, rootDecls) : "");
   }
   return { sst, sstRaw };
@@ -186,7 +191,13 @@ function parseSheetXml(sheet: Sheet, xml: string, ctxs: SheetCtx) {
   sheet.rawRootAttrs = Array.from(root.attributes).map((at) => `${at.name}="${at.value.replace(/"/g, "&quot;")}"`).join(" ");
   const sst = ctxs.wb.sst;
   const sharedMasters = new Map<number, { f: string; r: number; c: number }>();
-  for (const el of kids(root)) {
+  for (const el of children(root)) {
+    if (el.namespaceURI !== NS_SS) {
+      // <mc:AlternateContent> wraps form controls and embedded objects: file it under what it holds, so it goes back in its place
+      const inner = el.localName === "AlternateContent" && children(children(el)[0])[0];
+      if (inner) sheet.rawBlocks.push({ name: inner.localName, xml: serialize(el, decls) });
+      continue;
+    }
     switch (el.localName) {
       case "dimension": break; // recomputed from cells
       case "sheetViews": {
@@ -197,8 +208,10 @@ function parseSheetXml(sheet: Sheet, xml: string, ctxs: SheetCtx) {
           sheet.view.tabSelected = bool(sv, "tabSelected");
           sheet.view.topLeft = a(sv, "topLeftCell") || undefined;
           sheet.view.rightToLeft = bool(sv, "rightToLeft");
+          const known = new Set(["showGridLines", "zoomScale", "zoomScaleNormal", "tabSelected", "topLeftCell", "rightToLeft", "workbookViewId"]);
+          sheet.view.extra = Array.from(sv.attributes).filter((at) => !at.name.includes(":") && !known.has(at.name)).map((at) => ` ${at.name}="${escapeXml(at.value)}"`).join("") || undefined;
           const pane = kid(sv, "pane");
-          if (pane && a(pane, "state") === "frozen") {
+          if (pane && /^frozen/.test(a(pane, "state") || "")) {
             sheet.freeze = { rows: num(pane, "ySplit") ?? 0, cols: num(pane, "xSplit") ?? 0 };
           }
           const sel = kids(sv, "selection");
@@ -210,6 +223,7 @@ function parseSheetXml(sheet: Sheet, xml: string, ctxs: SheetCtx) {
       case "sheetFormatPr":
         sheet.defaultRowHeight = num(el, "defaultRowHeight") ?? 15;
         { const w = num(el, "defaultColWidth"); const base = num(el, "baseColWidth"); if (w !== null) sheet.defaultColWidth = w; else if (base !== null) sheet.defaultColWidth = base + 0.71; }
+        sheet.rawBlocks.push({ name: "sheetFormatPr", xml: serialize(el, decls) });
         break;
       case "cols":
         for (const c of kids(el, "col")) {
@@ -267,12 +281,13 @@ function parseCell(cEl: Element, sst: string[], date1904: boolean, decls: Map<st
   let f: string | undefined;
   let sh: Cell["sh"];
   let arr: string | undefined;
-  let rich: string | undefined;
+  let rich: string | undefined, rawF: string | undefined;
   const fEl = kid(cEl, "f");
   if (fEl) {
     const ft = a(fEl, "t");
-    const text = fEl.textContent || "";
-    if (ft === "shared") {
+    const text = formulaFromFile(fEl.textContent || "");
+    if (ft === "dataTable") rawF = serialize(fEl, decls);
+    else if (ft === "shared") {
       const si = num(fEl, "si") ?? 0;
       const ref = a(fEl, "ref");
       if (ref) { sharedMasters.set(si, { f: text, r, c }); f = text; sh = { si, ref, master: true }; }
@@ -288,13 +303,13 @@ function parseCell(cEl: Element, sst: string[], date1904: boolean, decls: Map<st
   const vText = vEl ? vEl.textContent || "" : null;
   switch (t) {
     case "s": { const i = vText !== null ? parseInt(vText, 10) : -1; v = i >= 0 && i < sst.length ? sst[i] : ""; if (i >= 0 && sstRawRef[i]) rich = sstRawRef[i].replace(/^<(\w+:)?si\b/, "<is").replace(/<\/(\w+:)?si>$/, "</is>"); break; }
-    case "str": v = vText ?? ""; break;
+    case "str": v = decodeText(vText ?? ""); break;
     case "inlineStr": {
       const is = kid(cEl, "is");
       let text = "";
       let isRich = false;
-      if (is) for (const k of kids(is)) { if (k.localName === "t") text += k.textContent || ""; else if (k.localName === "r") { isRich = true; for (const tt of kids(k, "t")) text += tt.textContent || ""; } }
-      v = text;
+      if (is) for (const k of kids(is)) { if (k.localName === "t") text += k.textContent || ""; else { isRich = true; if (k.localName === "r") for (const tt of kids(k, "t")) text += tt.textContent || ""; } }
+      v = decodeText(text);
       if (isRich && is) rich = serialize(is, decls);
       break;
     }
@@ -303,12 +318,13 @@ function parseCell(cEl: Element, sst: string[], date1904: boolean, decls: Map<st
     case "d": { const d = vText ? new Date(vText) : null; v = d && !isNaN(d.getTime()) ? dateToSerial(d, date1904) : null; break; }
     default: v = vText !== null && vText !== "" ? parseFloat(vText) : null;
   }
-  if (v === null && !f && s === 0) return null;
+  if (v === null && !f && !rawF && s === 0) return null;
   const cell: Cell = { v, s };
   if (f !== undefined) cell.f = f;
   if (sh) cell.sh = sh;
   if (arr) cell.arr = arr;
   if (rich) cell.rich = rich;
+  if (rawF) cell.rawF = rawF;
   return cell;
 }
 

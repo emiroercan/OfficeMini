@@ -100,7 +100,7 @@ export function computePivot(wb: Workbook, def: PivotDef, styles: StyleResolver)
   for (let r = rg.r1 + 1; r <= rg.r2; r++) {
     if (def.filter && keyText(r, def.filter.field) !== def.filter.value) continue;
     const rp = def.rows.map((f) => keyText(r, f)), cp = def.cols.map((f) => keyText(r, f));
-    const rk = rp.join(""), ck = cp.join("");
+    const rk = rp.join("\u0001"), ck = cp.join("\u0001");
     if (!rowKeys.has(rk)) rowKeys.set(rk, { parts: rp, sort: def.rows.map((f) => sortVal(r, f)) });
     if (!colKeys.has(ck)) colKeys.set(ck, { parts: cp, sort: def.cols.map((f) => sortVal(r, f)) });
     let g = groups.get(rk); if (!g) { g = new Map(); groups.set(rk, g); }

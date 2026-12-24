@@ -9,6 +9,8 @@
     "dev:web": "vite --mode web",
     "build:web": "tsc --noEmit && vite build --mode web",
     "preview:web": "vite preview --mode web --outDir dist-web",
+    "test": "vitest run",
+    "test:sheets": "node scripts/e2e-sheets.mjs",
     "dev:ext": "vite --mode ext",
     "build:ext": "tsc --noEmit && vite build --mode ext",
     "pack:ext": "npm run build:ext && node scripts/pack-ext.mjs",
@@ -37,7 +39,9 @@
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2",
+    "jsdom": "^26.1.0",
     "typescript": "^5.7",
-    "vite": "^6"
+    "vite": "^6",
+    "vitest": "^3.2.7"
   }
 }
