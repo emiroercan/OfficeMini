@@ -219,6 +219,20 @@ try {
     await select("A2"); await press("4", "ctrl shift"); await sleep(50);
     eq(await js(() => { const w = om.loadXlsx(om.writeXlsx(om.wb(), "xlsx"), null), c = (k) => w.sheets[0].cells.get(k); return [c(0).f, c(1).v, c(16384).v, c(16385).f, c(16385).v, w.styles.xfs.length > 1]; }), ["TODAY()", "x\ny", 1.5, "A2*2", 3, true]);
   });
+  await check("printing: every column, and text runs over empty cells only", async (eq) => {
+    await fresh({ Sheet1: [["a title longer than one cell", null, null, "x"], ["a text cut by the cell beside it", "x"], Array.from({ length: 30 }, (_x, i) => "c" + i)] });
+    await page.evaluate("window.print = () => { window.__print = true; }; void 0");
+    await press("p", "ctrl"); await sleep(120);
+    await js(() => { const d = document.querySelector(".dialog"); d.querySelector("input[type=checkbox]").checked = false; [...d.querySelectorAll("button")].find((b) => b.textContent.trim() === "Print").click(); });
+    for (let i = 0; i < 40 && !(await page.evaluate("!!window.__print")); i++) await sleep(50);
+    await page.send("Emulation.setEmulatedMedia", { media: "print" });
+    eq(await js(() => {
+      const t = [...document.querySelectorAll("#print-sheet table")], box = (r) => t[0].rows[r].cells[0].querySelector("div");
+      return [t.flatMap((x) => [...x.rows[2].cells].map((c) => c.textContent)).join() === Array.from({ length: 30 }, (_x, i) => "c" + i).join(), t.every((x) => x.offsetWidth <= 720), box(0).scrollWidth <= box(0).clientWidth, box(1).scrollWidth > box(1).clientWidth, getComputedStyle(t[0].rows[0].cells[0]).fontFamily.includes("Calibri")];
+    }), [true, true, true, true, true]);
+    await page.send("Emulation.setEmulatedMedia", { media: "" });
+    await page.evaluate("window.dispatchEvent(new Event('afterprint')); void 0");
+  });
 } finally {
   clearTimeout(giveUp); cdp.close(); b.proc.kill(); await server.close();
 }
