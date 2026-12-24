@@ -90,8 +90,11 @@ function serve(port) {
 
 // ---- one browser ---------------------------------------------------------------
 
-async function suite(tag, exe, { port, web }) {
-  const WORK = path.join(os.tmpdir(), "officemini-e2e-" + tag);
+/** Every case waits for things that must NOT happen, so the cases are dealt out to PARTS browsers running side by side. */
+const PARTS = 4;
+
+async function suite(tag, exe, { port, web, part }) {
+  const WORK = path.join(os.tmpdir(), `officemini-e2e-${tag}-${part}`);
   const DL = path.join(WORK, "downloads"), LOCAL = path.join(WORK, "local");
   fs.rmSync(WORK, { recursive: true, force: true });
   fs.mkdirSync(DL, { recursive: true });
@@ -219,13 +222,17 @@ async function suite(tag, exe, { port, web }) {
       fails.push(...errs);
       rows.push({ phase, case: name, result: fails.length ? "FAIL" : "pass", detail: fails.join("; ") });
     }
+    let no = 0;
     async function run(phase, name, act, want) {
+      const mine = no++;
+      if (mine % PARTS !== part) return;
       await reset();
       const before = swLog.length;
       const ctx = await act();
       const got = await observe(6000, ctx);
       if (got.strays.length) notes.push(`${name}: other tabs open - ${got.strays.join(", ")}`);
       verdict(phase, name, got, want, swLog.slice(before));
+      rows[rows.length - 1].no = mine;
     }
 
     const pageUrl = `http://127.0.0.1:${web}/page.html`;
@@ -264,7 +271,7 @@ async function suite(tag, exe, { port, web }) {
     await run("switched off", "local .xlsx into a tab", localCase("Local Book.xlsx"), { editor: null, downloads: ["Local Book.xlsx"] });
     await settings({ enabled: true });
 
-    notes.push("file access off -> explainer -> on: not covered here (Chrome disables a pipe-loaded extension when the switch flips); a check by hand");
+    if (!part) notes.push("file access off -> explainer -> on: not covered here (Chrome disables a pipe-loaded extension when the switch flips); a check by hand");
   } catch (e) {
     rows.push({ phase: "harness", case: "-", result: "FAIL", detail: e.message });
   } finally {
@@ -290,7 +297,11 @@ for (const tag of wanted) {
 }
 if (!todo.length) { console.error("No browser to test with."); process.exit(2); }
 
-const results = await Promise.all(todo.map(([tag, exe], i) => suite(tag, exe, { port: 9361 + i, web: 9411 + i })));
+const results = await Promise.all(todo.map(async ([tag, exe], i) => {
+  const parts = await Promise.all(Array.from({ length: PARTS }, (_x, part) => suite(tag, exe, { port: 9361 + i * PARTS + part, web: 9411 + i * PARTS + part, part })));
+  const rows = parts.flatMap((p) => p.rows).sort((a, b) => (a.no ?? -1) - (b.no ?? -1)).map(({ no: _no, ...row }) => row);
+  return { browser: parts[0].browser, rows, notes: parts.flatMap((p) => p.notes) };
+}));
 let failed = 0, passed = 0;
 for (const r of results) {
   console.log("\n" + r.browser);
