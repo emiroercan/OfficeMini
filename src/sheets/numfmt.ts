@@ -173,6 +173,9 @@ function parseSection(src: string): Section {
     if (ch === "*") { flushLit(); sec.tokens.push({ t: "fill", s: s[i + 1] || " " }); i += 2; continue; }
     if (ch === "@") { flushLit(); sec.tokens.push({ t: "text" }); sec.isText = true; i++; continue; }
     if (/^general/i.test(s.slice(i))) { flushLit(); sec.tokens.push({ t: "general" }); sec.general = true; i += 7; continue; }
+    // fractions of a second: mm:ss.0
+    const last = sec.tokens[sec.tokens.length - 1], fr = !litBuf.s && last?.t === "date" && /^\[?s+\]?$/i.test(last.s) ? /^\.0{1,3}/.exec(s.slice(i)) : null;
+    if (fr) { sec.tokens.push({ t: "date", s: fr[0] }); i += fr[0].length; continue; }
     // date/time tokens
     const dm = /^(yyyy|yy|mmmmm|mmmm|mmm|mm|m|dddd|ddd|dd|d|hh|h|ss|s|AM\/PM|am\/pm|A\/P|a\/p)/i.exec(s.slice(i));
     if (dm && !/^[0#?]/.test(ch)) {
@@ -206,10 +209,10 @@ function parseSection(src: string): Section {
       sec.exp = { plus, digits: Math.max(1, digits) };
       i = j; continue;
     }
-    if (ch === "/" && seenDigit && !afterPoint && /[?#0]/.test(s[i + 1] || "")) {
-      // fraction: read denominator pattern
+    if (ch === "/" && seenDigit && !afterPoint && /[?#\d]/.test(s[i + 1] || "")) {
+      // fraction: read denominator pattern, or the denominator itself (# ?/16)
       let j = i + 1, den = "";
-      while (j < s.length && /[?#0]/.test(s[j])) { den += s[j]; j++; }
+      while (j < s.length && /[?#\d]/.test(s[j])) { den += s[j]; j++; }
       sec.fraction = { num: "?", den };
       i = j; continue;
     }
@@ -289,19 +292,24 @@ function renderNumber(sec: Section, v: number): string {
   if (sec.scale) n /= Math.pow(1000, sec.scale);
   let numText: string;
   if (sec.exp) {
-    let e = n === 0 ? 0 : Math.floor(Math.log10(n));
-    let mant = n / Math.pow(10, e);
-    mant = parseFloat(fixed(mant, sec.fracDigits));
-    if (mant >= 10) { mant /= 10; e++; }
-    let m = fixed(mant, sec.fracDigits);
+    // "##0.0E+0": as many digits before the point as there are places, so the exponent goes in steps of three
+    const step = Math.max(1, sec.intDigits), at = (e: number) => fixed(e < 0 ? n * Math.pow(10, -e) : n / Math.pow(10, e), sec.fracDigits);
+    let e = n === 0 ? 0 : Math.floor(Math.floor(Math.log10(n) + 1e-12) / step) * step;
+    let m = at(e);
+    if (parseFloat(m) >= Math.pow(10, step)) { e += step; m = at(e); }
+    m = m.padStart(sec.intMin + m.length - m.split(".")[0].length, "0");
     if (sec.fracDigits > sec.fracMin) m = m.replace(/\.?0+$/, "");
     numText = m.replace(".", current.decimal) + "E" + (e < 0 ? "-" : sec.exp.plus ? "+" : "") + pad(Math.abs(e), sec.exp.digits);
   } else if (sec.fraction) {
-    const whole = Math.floor(n);
-    const frac = n - whole;
-    const maxDen = Math.pow(10, sec.fraction.den.length) - 1;
-    let bestN = 0, bestD = 1, bestErr = frac;
-    for (let d = 1; d <= maxDen; d++) { const nn = Math.round(frac * d); const err = Math.abs(frac - nn / d); if (err < bestErr) { bestErr = err; bestN = nn; bestD = d; if (err === 0) break; } }
+    let whole = Math.floor(n), bestN = 0, bestD = 1;
+    const frac = n - whole, given = /[1-9]/.test(sec.fraction.den) ? parseInt(sec.fraction.den, 10) : 0;
+    if (given) { bestD = given; bestN = Math.round(frac * given); }
+    else {
+      const maxDen = Math.pow(10, Math.min(4, sec.fraction.den.length)) - 1;
+      let bestErr = frac;
+      for (let d = 1; d <= maxDen; d++) { const nn = Math.round(frac * d); const err = Math.abs(frac - nn / d); if (err < bestErr - 1e-12) { bestErr = err; bestN = nn; bestD = d; if (err < 1e-12) break; } }
+    }
+    if (bestN === bestD) { whole++; bestN = 0; }   // 99.995 is 100, not 99 1/1
     numText = (whole ? whole + " " : "") + (bestN ? `${bestN}/${bestD}` : whole ? "" : "0");
   } else {
     let [intPart, fracPart = ""] = fixed(n, Math.min(sec.fracDigits, 20)).split(".");
@@ -318,8 +326,10 @@ function renderNumber(sec: Section, v: number): string {
 }
 
 function renderDate(sec: Section, v: number, date1904: boolean): string {
+  if (v < 0 && sec.elapsed) return "-" + renderDate(sec, -v, date1904);   // a duration can be negative
   if (v < 0 || v >= 2958466) return fmtGeneral(v);   // no date Excel can show: the number itself, never ####
-  const totalSec = Math.round(v * 86400);
+  const places = Math.max(0, ...sec.tokens.map((t) => (t.t === "date" && t.s[0] === "." ? t.s.length - 1 : 0)));
+  const ticks = Math.round(v * 86400 * 10 ** places), totalSec = Math.floor(ticks / 10 ** places);
   const d = serialToDate(Math.floor(totalSec / 86400), date1904);   // a hair before midnight is the next day
   const daySec = ((totalSec % 86400) + 86400) % 86400;
   const h24 = Math.floor(daySec / 3600), mi = Math.floor((daySec % 3600) / 60), ss = daySec % 60;
@@ -333,9 +343,8 @@ function renderDate(sec: Section, v: number, date1904: boolean): string {
     if (t.t !== "date") continue;
     const s = t.s;
     const lower = s.toLowerCase();
-    if (lower === "[h]") { out += String(Math.floor(totalSec / 3600)); continue; }
-    if (lower === "[m]") { out += String(Math.floor(totalSec / 60)); continue; }
-    if (lower === "[s]") { out += String(totalSec); continue; }
+    if (lower[0] === "[") { out += pad(Math.floor(totalSec / (lower[1] === "h" ? 3600 : lower[1] === "m" ? 60 : 1)), lower.length - 2); continue; }
+    if (lower[0] === ".") { out += current.decimal + pad(ticks % 10 ** places, places).slice(0, lower.length - 1); continue; }
     if (lower === "yyyy") out += String(y);
     else if (lower === "yy") out += pad(y % 100, 2);
     else if (lower === "mmmmm") out += current.months[mo][0];
@@ -345,7 +354,7 @@ function renderDate(sec: Section, v: number, date1904: boolean): string {
       // minutes when adjacent to h/s, else month
       const prev = toks.slice(0, i).reverse().find((x) => x.t === "date") as { s: string } | undefined;
       const next = toks.slice(i + 1).find((x) => x.t === "date") as { s: string } | undefined;
-      const isMinute = (prev && /^(h|hh|\[h\])$/i.test(prev.s)) || (next && /^(s|ss)$/i.test(next.s));
+      const isMinute = (prev && /^\[?h+\]?$/i.test(prev.s)) || (next && /^(s|ss)$/i.test(next.s));
       if (isMinute) out += lower === "mm" ? pad(mi, 2) : String(mi);
       else out += lower === "mm" ? pad(mo + 1, 2) : String(mo + 1);
     }
@@ -581,9 +590,9 @@ export function editText(v: Value, code: string, date1904 = false): string {
   if (isDateFormat(code)) {
     const secs = parseFormat(code);
     const toks = secs.flatMap((s) => s.tokens.filter((t) => t.t === "date") as { s: string }[]);
-    const isMinute = (i: number) => (toks[i - 1] && /^(h|hh|\[h\])$/i.test(toks[i - 1].s)) || (toks[i + 1] && /^(s|ss)$/i.test(toks[i + 1].s));
+    const isMinute = (i: number) => (toks[i - 1] && /^\[?h+\]?$/i.test(toks[i - 1].s)) || (toks[i + 1] && /^(s|ss)$/i.test(toks[i + 1].s));
     const hasDate = toks.some((t, i) => /^(yy|yyyy|d|dd|ddd|dddd|mmm|mmmm|mmmmm)$/i.test(t.s) || (/^(m|mm)$/i.test(t.s) && !isMinute(i)));
-    const elapsed = toks.some((t) => /^\[(h|m|s)\]$/i.test(t.s));
+    const elapsed = toks.some((t) => /^\[(h+|m+|s+)\]$/i.test(t.s));
     if (elapsed) return formatValue(v, "[h]:mm:ss", date1904).text;
     if (!hasDate) return formatValue(v, "hh:mm:ss", date1904).text;
     const hasTime = toks.some((t) => /^(h|hh|s|ss|am\/pm|a\/p)$/i.test(t.s));

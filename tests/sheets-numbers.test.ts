@@ -166,3 +166,18 @@ describe("CSV files", () => {
   });
 });
 void parseLocaleNumber;
+
+test("durations, fractions and engineering notation", () => {
+  const show = (v: number, code: string) => formatValue(v, code).text.trim();
+  expect(show(1.5, "[mm]:ss")).toBe("2160:00");
+  expect(show(0.5 / 1440, "[mm]:ss")).toBe("00:30");
+  expect(show(1.25, "[hh]:mm")).toBe("30:00");
+  expect(show(-1.25, "[h]:mm")).toBe("-30:00");
+  expect(show(1234.5678, "mm:ss.0")).toBe("37:37,9");
+  expect(show(59.96 / 86400, "mm:ss.0")).toBe("01:00,0");
+  expect(show(99.995, "# ?/?")).toBe("100");
+  expect(show(2.75, "# ??/16")).toBe("2 12/16");
+  expect(show(0.125, "# ?/?")).toBe("1/8");
+  expect([45292.75, 0.5, 999.96, 1234567, 0].map((v) => show(v, "##0.0E+0"))).toEqual(["45,3E+3", "500,0E-3", "1,0E+3", "1,2E+6", "0,0E+0"]);
+  expect([1234.5678, 99.995, 0.004].map((v) => show(v, "0.00E+00"))).toEqual(["1,23E+03", "1,00E+02", "4,00E-03"]);
+});
