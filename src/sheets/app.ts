@@ -1087,6 +1087,7 @@ function moveRange(src: Range, dst: Range, copy: boolean) {
     if (!copy && cell) changes.push({ r, c, cell: null });
   }));
   for (const [k, cell] of moved) { const r = rowOf(k), c = colOf(k); if (r >= MAXR || c >= MAXC) continue; changes.push({ r, c, cell }); }
+  if (!changes.length) return;
   const before = selSnapshot();
   const entries = [cellsEntry(s, changes, "Move cells")];
   const landed: Range = { r1: dstRows[0] ?? dst.r1, c1: dstCols[0] ?? dst.c1, r2: dstRows[dstRows.length - 1] ?? dst.r2, c2: dstCols[dstCols.length - 1] ?? dst.c2 };
@@ -1950,8 +1951,9 @@ function buildFindbar() {
     } catch { input.classList.add("invalid"); matcher = null; return false; }
   };
   const cellText = (s: Sheet, cell: Cell): string => opts.formulas && cell.f !== undefined ? "=" + cell.f : (typeof cell.v === "string" ? cell.v : displayOf(cell, styles()));
+  let scanned: Sheet | null = null;
   const scan = () => {
-    matches = [];
+    matches = []; scanned = sheet();
     if (!matcher) return;
     const sheets = opts.allSheets && !scope ? wb().sheets.map((s, i) => [s, i] as const) : [[sheet(), grid().sheetIdx()] as const];
     for (const [s, i] of sheets) {
@@ -1977,6 +1979,7 @@ function buildFindbar() {
   const refresh = () => { buildMatcher(); scan(); moved(); };
   /** The selection moved: which match it is at, without searching the sheet again on every arrow key. */
   const moved = () => {
+    if (scanned !== sheet() && !opts.allSheets) { refresh(); return; }   // another tab: its own matches
     // keep position: the match at/after the active cell
     const a = grid().selection.active, si = grid().sheetIdx();
     const idx = matches.findIndex((m) => m.sheet > si || (m.sheet === si && (m.r > a.r || (m.r === a.r && m.c >= a.c))));

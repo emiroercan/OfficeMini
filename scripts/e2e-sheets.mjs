@@ -32,7 +32,7 @@ await cdp.send("Browser.grantPermissions", { permissions: ["clipboardReadWrite",
 
 const js = (f, ...args) => page.evaluate(`(${f})(...${JSON.stringify(args)})`);
 // ---- keyboard and mouse
-const CODES = { Enter: 13, Escape: 27, Tab: 9, Delete: 46, Backspace: 8, ArrowUp: 38, ArrowDown: 40, ArrowLeft: 37, ArrowRight: 39, F2: 113, Home: 36, End: 35 };
+const CODES = { Enter: 13, Escape: 27, Tab: 9, Delete: 46, Backspace: 8, ArrowUp: 38, ArrowDown: 40, ArrowLeft: 37, ArrowRight: 39, F2: 113, Home: 36, End: 35, PageUp: 33, PageDown: 34 };
 async function press(k, mods = "") {
   const modifiers = (/alt/.test(mods) ? 1 : 0) | (/ctrl/.test(mods) ? 2 : 0) | (/shift/.test(mods) ? 8 : 0);
   const letter = /^[a-z]$/i.test(k), digit = /^\d$/.test(k);
@@ -83,6 +83,7 @@ async function fresh(sheets, locale = "tr") {
     w.active = 0; om.app.engine.recalcAll(); om.grid().setSheet(0); om.grid().invalidate();
   }, sheets, locale);
   await sleep(120);
+  if (Object.keys(sheets).length > 1) { await press("PageDown", "ctrl"); await press("PageUp", "ctrl"); }   // draws the tabs of the sheets put in above
   await click(...(await at("A1")));
 }
 const undo = async (n = 1) => { for (let i = 0; i < n; i++) await press("z", "ctrl"); await sleep(40); };
@@ -173,9 +174,12 @@ try {
     await press("L", "ctrl shift"); eq(await js(() => [om.sheet().hiddenRowsByFilter.size, om.sheet().autoFilter]), [0, null], "removed");
   });
   await check("find: any of the i's, and replace keeps formulas and ids", async (eq) => {
-    await fresh({ Sheet1: [["INFO"], ["ILIK bilgi"], ["=1+1"], ["0555 1"]] });
+    await fresh({ Sheet1: [["INFO"], ["ILIK bilgi"], ["=1+1"], ["0555 1"]], Two: [["info"], ["info"], ["info"]] });
     await press("h", "ctrl"); await sleep(80); await press("a", "ctrl"); await type("info"); await sleep(250);
     eq(await js(() => document.querySelector("#findbar .count").textContent), "1 of 1");
+    const tab = (i) => js((i) => { const q = document.querySelector(`.sheet-tab[data-idx="${i}"]`).getBoundingClientRect(); return [q.x + q.width / 2, q.y + q.height / 2]; }, i);
+    await click(...(await tab(1))); eq(await js(() => document.querySelector("#findbar .count").textContent), "1 of 3", "other tab"); await click(...(await tab(0)));
+    await click(...(await js(() => { const q = document.querySelector('#findbar input[aria-label="Find"]').getBoundingClientRect(); return [q.x + 20, q.y + q.height / 2]; })));
     await press("a", "ctrl"); await type("ilik"); await sleep(250);
     eq(await js(() => document.querySelector("#findbar .count").textContent), "1 of 1", "ilik");
     await press("a", "ctrl"); await type(" 1"); await press("Tab"); await sleep(250);

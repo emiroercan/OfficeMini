@@ -262,19 +262,19 @@ export function inputCell(wb: Workbook, sheet: Sheet, r: number, c: number, text
 
 // ---- structural ------------------------------------------------------------------
 
-interface SheetSnapshot { cells: Map<number, Cell> | null; rows: Map<number, RowInfo>; cols: ColInfo[]; merges: Range[]; autoFilter: Range | null; hyperlinks: Hyperlink[]; freeze: Sheet["freeze"]; autoFreeze: boolean; maxRow: number; maxCol: number; }
+interface SheetSnapshot { cells: Map<number, Cell> | null; rows: Map<number, RowInfo>; cols: ColInfo[]; merges: Range[]; autoFilter: Range | null; hyperlinks: Hyperlink[]; freeze: Sheet["freeze"]; autoFreeze: boolean; rawBlocks: RawBlock[]; maxRow: number; maxCol: number; }
 /**
  * `cells`: "copy" for a change made cell by cell in the live map, "keep" when the change replaces the
  * map (then the old one is simply held on to), "none" when no cell changes. On a sheet with hundreds
  * of thousands of cells every copy costs tens of megabytes per undo step.
  */
 function snapshot(sheet: Sheet, cells: "copy" | "keep" | "none"): SheetSnapshot {
-  return { cells: cells === "none" ? null : cells === "keep" ? sheet.cells : new Map(sheet.cells), rows: new Map(sheet.rows), cols: sheet.cols.map((c) => ({ ...c })), merges: sheet.merges.map((m) => ({ ...m })), autoFilter: sheet.autoFilter ? { ...sheet.autoFilter } : null, hyperlinks: sheet.hyperlinks.map((h) => ({ ...h })), freeze: sheet.freeze ? { ...sheet.freeze } : null, autoFreeze: sheet.autoFreeze, maxRow: sheet.maxRow, maxCol: sheet.maxCol };
+  return { cells: cells === "none" ? null : cells === "keep" ? sheet.cells : new Map(sheet.cells), rows: new Map(sheet.rows), cols: sheet.cols.map((c) => ({ ...c })), merges: sheet.merges.map((m) => ({ ...m })), autoFilter: sheet.autoFilter ? { ...sheet.autoFilter } : null, hyperlinks: sheet.hyperlinks.map((h) => ({ ...h })), freeze: sheet.freeze ? { ...sheet.freeze } : null, autoFreeze: sheet.autoFreeze, rawBlocks: sheet.rawBlocks, maxRow: sheet.maxRow, maxCol: sheet.maxCol };
 }
 function restore(sheet: Sheet, s: SheetSnapshot, keep: boolean) {
   if (s.cells) { sheet.formulaKeys = undefined; sheet.cells = keep ? s.cells : new Map(s.cells); sheet.maxRow = s.maxRow; sheet.maxCol = s.maxCol; }
   sheet.rows = new Map(s.rows); sheet.cols = s.cols.map((c) => ({ ...c })); sheet.merges = s.merges.map((m) => ({ ...m }));
-  sheet.autoFilter = s.autoFilter ? { ...s.autoFilter } : null; sheet.hyperlinks = s.hyperlinks.map((h) => ({ ...h })); sheet.freeze = s.freeze ? { ...s.freeze } : null; sheet.autoFreeze = s.autoFreeze;
+  sheet.autoFilter = s.autoFilter ? { ...s.autoFilter } : null; sheet.hyperlinks = s.hyperlinks.map((h) => ({ ...h })); sheet.freeze = s.freeze ? { ...s.freeze } : null; sheet.autoFreeze = s.autoFreeze; sheet.rawBlocks = s.rawBlocks;
   sheet.dirty = true;
 }
 
