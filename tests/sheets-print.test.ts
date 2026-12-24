@@ -27,8 +27,8 @@ afterEach(() => { vi.restoreAllMocks(); });
 
 test("cells keep their formatting on paper", async () => {
   const { wb, s } = book([["Total", 0.5]]);
-  put(s, "A1", "Total", xfWith(wb.styles, 0, { bold: true, fill: "#FFE699", halign: "center" }));
-  put(s, "B1", 0.5, xfWith(wb.styles, 0, { numFmt: "0%", italic: true }));
+  put(s, "A1", "Total", xfWith(wb.styles, 0, { font: { bold: true }, fill: "#FFE699", halign: "center" }));
+  put(s, "B1", 0.5, xfWith(wb.styles, 0, { numFmt: "0%", font: { italic: true } }));
   const [t] = await printed(wb, s), [a, b] = Array.from(t.rows[0].cells);
   expect(a.getAttribute("style")).toMatch(/^font:bold 11pt "Calibri"/);
   expect([a.style.textAlign, a.style.verticalAlign, a.style.backgroundColor]).toEqual(["center", "bottom", "rgb(255, 230, 153)"]);
