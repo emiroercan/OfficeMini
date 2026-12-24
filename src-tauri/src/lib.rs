@@ -39,12 +39,32 @@ fn write_file(request: Request<'_>) -> Result<(), String> {
         InvokeBody::Raw(b) => b.as_slice(),
         InvokeBody::Json(_) => return Err("expected raw body".into()),
     };
-    let tmp = format!("{}.omtmp", path);
-    std::fs::write(&tmp, data).map_err(|e| format!("{}: {}", tmp, e))?;
-    if let Err(e) = std::fs::rename(&tmp, &path) {
-        // Rename over an open/locked file can fail on Windows; fall back to a direct write.
+    replace_file(&path, data)
+}
+
+/// Put `data` in place of a file so that a crash or a full disk never leaves half of it: the new
+/// content is written and flushed beside it first, then takes its name.
+fn replace_file(path: &str, data: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    // Renaming over a symbolic link would replace the link; write to the file it points at.
+    let is_link = std::fs::symlink_metadata(path).map(|m| m.file_type().is_symlink()).unwrap_or(false);
+    let target = if is_link { std::fs::canonicalize(path).unwrap_or_else(|_| path.into()) } else { std::path::PathBuf::from(path) };
+    let mut tmp = target.clone().into_os_string();
+    tmp.push(".omtmp");
+    let written = std::fs::File::create(&tmp).and_then(|mut f| {
+        f.write_all(data)?;
+        f.sync_all()
+    });
+    #[cfg(unix)]
+    if let Ok(m) = std::fs::metadata(&target) {
+        let _ = std::fs::set_permissions(&tmp, m.permissions());
+    }
+    let replaced = written.and_then(|_| std::fs::rename(&tmp, &target));
+    if let Err(e) = replaced {
+        // The folder may not be writable, or another program may hold the file: write into it
+        // directly. The copy beside it goes only once that worked.
+        std::fs::write(&target, data).map_err(|e2| format!("{}: {} / {}", path, e, e2))?;
         let _ = std::fs::remove_file(&tmp);
-        std::fs::write(&path, data).map_err(|e2| format!("{}: {} / {}", path, e, e2))?;
     }
     Ok(())
 }
@@ -188,23 +208,32 @@ fn file_mtime(path: String) -> Option<u64> {
     std::fs::metadata(&path).ok().map(|md| mtime_secs(&md))
 }
 
-/// Open a path with the OS default handler (used for hyperlinks / "show in folder").
+/// Open a link with the OS default handler. The address comes from a document somebody may have
+/// received by mail, so only web and mail addresses are accepted (not programs or files), and it
+/// never passes through a command line where `&` would start another command.
 #[tauri::command]
 fn open_external(url: String) -> Result<(), String> {
+    let url = url.trim();
+    let scheme = url.split(':').next().unwrap_or("").to_ascii_lowercase();
+    if !url.contains(':') || !["http", "https", "mailto", "tel", "sms", "ftp", "ftps"].contains(&scheme.as_str()) || url.chars().any(|c| c.is_control()) {
+        return Err(format!("This link cannot be opened: {}", url));
+    }
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", &url])
-            .spawn()
-            .map_err(|e| e.to_string())?;
+        use windows::core::{w, HSTRING};
+        use windows::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+        let r = unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(url), None, None, SW_SHOWNORMAL) };
+        if r.0 as isize <= 32 {
+            return Err(format!("Could not open {}", url));
+        }
     }
     #[cfg(target_os = "linux")]
     {
-        std::process::Command::new("xdg-open").arg(&url).spawn().map_err(|e| e.to_string())?;
+        std::process::Command::new("xdg-open").arg(url).spawn().map_err(|e| e.to_string())?;
     }
     #[cfg(target_os = "macos")]
     {
-        std::process::Command::new("open").arg(&url).spawn().map_err(|e| e.to_string())?;
+        std::process::Command::new("open").arg(url).spawn().map_err(|e| e.to_string())?;
     }
     Ok(())
 }
