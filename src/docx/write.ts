@@ -4,11 +4,11 @@
 import { Node as PMNode, Mark } from "prosemirror-model";
 import { schema, SectProps } from "../schema";
 import { NS, parseXml, child, children, wattr, serialize, escapeXml, escapeXmlText, NO_BREAK_HYPHEN, SOFT_HYPHEN } from "./xml";
-import { Package, parseRels, resolveTarget, REL_TYPES } from "./zip";
+import { Package, parseRels, resolveTarget, mimeForExt, Relationship, REL_TYPES } from "./zip";
 import { ctx, NumLevel, AbstractNum, NumDef } from "./styles";
 import { parsePPr, parseRPr, parseTcPr, parseTblPr, ParaProps, RunProps, CellProps, TableProps, Border } from "./props";
 import { pxToEmu, pxToTwips, fmt } from "./units";
-import type { LoadedDoc } from "./parse";
+import { parseSectPr, enclose, LoadedDoc, SdtInfo } from "./parse";
 import { TableMap } from "prosemirror-tables";
 
 const PPR_ORDER = ["pStyle", "keepNext", "keepLines", "pageBreakBefore", "framePr", "widowControl", "numPr", "suppressLineNumbers", "pBdr", "shd", "tabs", "suppressAutoHyphens", "kinsoku", "wordWrap", "overflowPunct", "topLinePunct", "autoSpaceDE", "autoSpaceDN", "bidi", "adjustRightInd", "snapToGrid", "spacing", "ind", "contextualSpacing", "mirrorIndents", "suppressOverlap", "jc", "textDirection", "textAlignment", "textboxTightWrap", "outlineLvl", "divId", "cnfStyle", "rPr", "sectPr", "pPrChange"];
@@ -16,7 +16,17 @@ const RPR_ORDER = ["rStyle", "rFonts", "b", "bCs", "i", "iCs", "caps", "smallCap
 const TCPR_ORDER = ["cnfStyle", "tcW", "gridSpan", "hMerge", "vMerge", "tcBorders", "shd", "noWrap", "tcMar", "textDirection", "tcFitText", "vAlign", "hideMark", "headers", "cellIns", "cellDel", "cellMerge", "tcPrChange"];
 const TBLPR_ORDER = ["tblStyle", "tblpPr", "tblOverlap", "bidiVisual", "tblStyleRowBandSize", "tblStyleColBandSize", "tblW", "jc", "tblCellSpacing", "tblInd", "tblBorders", "shd", "tblLayout", "tblCellMar", "tblLook", "tblCaption", "tblDescription", "tblPrChange"];
 
+const TRPR_ORDER = ["cnfStyle", "divId", "gridBefore", "gridAfter", "wBefore", "wAfter", "cantSplit", "trHeight", "tblHeader", "tblCellSpacing", "jc", "hidden", "ins", "del", "trPrChange"];
+const SECTPR_ORDER = ["headerReference", "footerReference", "footnotePr", "endnotePr", "type", "pgSz", "pgMar", "paperSrc", "pgBorders", "lnNumType", "pgNumType", "cols", "formProt", "vAlign", "noEndnote", "titlePg", "textDirection", "bidi", "rtlGutter", "docGrid", "printerSettings", "sectPrChange"];
+
 const XML_DECL = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n';
+
+const MAIN_TYPES: Record<string, string> = {
+  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+  dotx: "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml",
+  docm: "application/vnd.ms-word.document.macroEnabled.main+xml",
+  dotm: "application/vnd.ms-word.template.macroEnabledTemplate.main+xml",
+};
 
 const REQUIRED_DECLS: Record<string, string> = {
   w: NS.w, r: NS.r, wp: NS.wp, a: NS.a, pic: NS.pic, mc: NS.mc, v: NS.v, o: NS.o,
@@ -82,71 +92,143 @@ function borderEl(doc: Document, name: string, b: Border): Element {
   return el;
 }
 
-interface WriteOptions { docPart: string; }
+/** Add elements at the end of a part's root element, which may be written as an empty `<Tag/>`. */
+function appendTo(xml: string, tag: string, add: string): string {
+  const end = xml.lastIndexOf(`</${tag}>`);
+  if (end >= 0) return xml.slice(0, end) + add + xml.slice(end);
+  return xml.replace(new RegExp(`<${tag}\\b([^>]*?)/>`), (_m, at) => `<${tag}${at}>${add}</${tag}>`);
+}
+
+/** Replace the content of every outermost w:txbxContent (the DrawingML box and its VML fallback). */
+function fillTextboxes(raw: string, content: string): string {
+  let out = "", from = 0, depth = 0;
+  for (const m of raw.matchAll(/<(\/?)((?:[\w.-]+:)?txbxContent)\b[^>]*?(\/?)>/g)) {
+    const [tag, close, name, empty] = m, at = m.index!;
+    if (empty) { if (depth === 0) { out += raw.slice(from, at) + tag.replace(/\s*\/>$/, ">") + content + `</${name}>`; from = at + tag.length; } }
+    else if (!close) { if (depth++ === 0) { out += raw.slice(from, at + tag.length) + content; from = at + tag.length; } }
+    else if (--depth === 0) from = at;
+  }
+  return out + raw.slice(from);
+}
+
+const FLD_CHAR = /<(?:[\w.-]+:)?fldChar\b[^>]*fldCharType="(begin|separate|end)"[^>]*>/g;
+
+/**
+ * Close fields whose end was deleted and drop ends whose beginning was. A table of contents is one
+ * field over many paragraphs, and its end usually sits alone in the blank line after it.
+ */
+function balanceFields(xml: string): string {
+  const open: { at: number }[] = [];
+  const edits: { at: number; len: number; add: string }[] = [];
+  for (const m of xml.matchAll(FLD_CHAR)) {
+    const top = open[open.length - 1];
+    if (m[1] === "begin") open.push({ at: m.index! });
+    else if (m[1] === "separate" && top) top.at = m.index!;
+    else if (top) open.pop();
+    else if (m[0].endsWith("/>")) edits.push({ at: m.index!, len: m[0].length, add: "" });
+  }
+  // The field then ends with the paragraph its result starts in; what follows is ordinary text.
+  for (const o of open) edits.push({ at: xml.indexOf("</w:p>", o.at), len: 0, add: '<w:r><w:fldChar w:fldCharType="end"/></w:r>' });
+  for (const e of edits.sort((a, b) => b.at - a.at)) if (e.at >= 0) xml = xml.slice(0, e.at) + e.add + xml.slice(e.at + e.len);
+  return xml;
+}
+
+/** A cell the parser added to fill a short row, still without content or formatting. */
+function isBlankPad(cell: PMNode): boolean {
+  const { pad, ...rest } = cell.attrs.props, p = cell.firstChild!;
+  const plain = (o: object) => Object.values(o).every((v) => v === null || v === undefined);
+  return !!pad && cell.attrs.rowspan === 1 && plain(rest) && cell.childCount === 1 && p.type === schema.nodes.paragraph && !p.content.size && plain(p.attrs.props);
+}
 
 export class DocxWriter {
   private frag: Frag;
   private rprCache = new Map<string, string>();
-  private rels: Map<string, { id: string; type: string; target: string; mode: string | null }>;
+  private rels: Map<string, Relationship>;
+  private relsPart: string;
   private newRels: string[] = [];
   private nextRelId: number;
-  private nextDocPrId: number;
-  private newMedia: { part: string; bytes: Uint8Array; ext: string }[] = [];
+  private docPrIds = new Set<number>();
+  private newMedia: { part: string; bytes: Uint8Array; ext: string; rId: string }[] = [];
+  private sdtsWritten = new Set<number>();
+  private markersWritten = new Set<string>();
   private mediaCounter: number;
   private docPart: string;
-  private docDir: string;
   private themeFonts = ctx.theme;
 
   constructor(private loaded: LoadedDoc) {
     this.frag = new Frag(loaded.rootDecls);
     this.docPart = loaded.docPart;
-    this.docDir = this.docPart.split("/").slice(0, -1).join("/");
-    this.rels = loaded.rels;
+    // Read from the package, not from `loaded`: an earlier save that could not reach the disk has
+    // already added its relationships and media there.
+    this.relsPart = resolveTarget(this.docPart, "_rels/" + this.docPart.split("/").pop() + ".rels");
+    this.rels = parseRels(loaded.pkg.text(this.relsPart));
     let max = 0;
     for (const id of this.rels.keys()) { const m = /^rId(\d+)$/.exec(id); if (m) max = Math.max(max, parseInt(m[1], 10)); }
     this.nextRelId = max + 1;
-    const ids = loaded.docXml.match(/docPr id="(\d+)"/g) || [];
-    this.nextDocPrId = ids.reduce((m, s) => Math.max(m, parseInt(/(\d+)/.exec(s)![1], 10)), 0) + 1;
+    for (const m of loaded.docXml.matchAll(/docPr\b[^>]*?\sid="(\d+)"/g)) this.docPrIds.add(parseInt(m[1], 10));
     let mc = 0;
-    for (const name of loaded.pkg.parts.keys()) { const m = /media\/image(\d+)\./.exec(name); if (m) mc = Math.max(mc, parseInt(m[1], 10)); }
+    // Large pictures are still compressed (`deferred`) but their names are taken all the same.
+    for (const name of [...loaded.pkg.parts.keys(), ...loaded.pkg.deferred]) { const m = /media\/image(\d+)\./i.exec(name); if (m) mc = Math.max(mc, parseInt(m[1], 10)); }
     this.mediaCounter = mc + 1;
   }
 
   // ---- package level ------------------------------------------------------
 
-  write(doc: PMNode): Uint8Array {
+  write(doc: PMNode, ext?: string): Uint8Array {
     const pkg = this.loaded.pkg;
-    const bodyXml = this.writeBlocks(doc.content);
-    const sectXml = this.writeSectPr(doc.attrs.sect as SectProps);
-    // Reassemble document.xml around the original root element.
-    const original = this.loaded.docXml;
-    const rootMatch = /<w:document\b[^>]*>/.exec(original);
-    if (!rootMatch) throw new Error("document root not found");
-    let rootOpen = rootMatch[0];
-    for (const [p, uri] of Object.entries(REQUIRED_DECLS)) if (!new RegExp(`xmlns:${p}=`).test(rootOpen)) rootOpen = rootOpen.replace(/>$/, ` xmlns:${p}="${uri}">`);
+    let bodyXml = this.writeBlocks(doc.content);
+    const balanced = balanceFields(bodyXml);
+    if (balanced !== bodyXml && balanceFields(this.loaded.docXml) === this.loaded.docXml) bodyXml = balanced;
+    // Reassemble document.xml around the original root element, whatever prefix it uses.
+    const root = parseXml(this.loaded.docXml).documentElement;
+    let rootOpen = "<" + root.nodeName;
+    for (const a of Array.from(root.attributes)) rootOpen += ` ${a.name}="${escapeXml(a.value)}"`;
+    for (const [p, uri] of Object.entries(REQUIRED_DECLS)) if (!root.hasAttribute("xmlns:" + p)) rootOpen += ` xmlns:${p}="${uri}"`;
     // Preserve non-body children of the root (e.g. w:background).
-    const xmlDoc = parseXml(original);
     let before = "", after = "";
-    let seenBody = false;
-    for (const c of children(xmlDoc.documentElement)) {
-      if (c.namespaceURI === NS.w && c.localName === "body") { seenBody = true; continue; }
+    let seenBody = false, hadSect = false;
+    for (const c of children(root)) {
+      if (c.namespaceURI === NS.w && c.localName === "body") { seenBody = true; hadSect = !!child(c, NS.w, "sectPr"); continue; }
       if (seenBody) after += this.frag.ser(c); else before += this.frag.ser(c);
     }
-    const out = XML_DECL + rootOpen + before + "<w:body>" + bodyXml + sectXml + "</w:body>" + after + "</w:document>";
+    const sectXml = this.writeSectPr(doc.attrs.sect as SectProps, hadSect);
+    const out = `${XML_DECL}${rootOpen}>${before}<w:body>${bodyXml}${sectXml}</w:body>${after}</${root.nodeName}>`;
     pkg.setText(this.docPart, out);
+    this.flushNumbering(pkg);
     this.flushRels(pkg);
     this.flushMedia(pkg);
-    this.flushNumbering(pkg);
+    if (ext && MAIN_TYPES[ext]) this.setMainType(pkg, ext);
     return pkg.toBytes();
+  }
+
+  /** A template or macro document saved under another extension: Word refuses to open it unless the declared type agrees. */
+  private setMainType(pkg: Package, ext: string) {
+    const ct = pkg.text("[Content_Types].xml") || "";
+    const cur = Object.entries(MAIN_TYPES).find(([, type]) => ct.includes(`"${type}"`));
+    if (!cur || cur[0] === ext) return;
+    let next = ct.replace(`"${cur[1]}"`, `"${MAIN_TYPES[ext]}"`);
+    if (!ext.endsWith("m")) {
+      const drop = (xml: string, what: RegExp) => xml.replace(/<(?:Override|Relationship)\b[^>]*>/g, (tag) => (what.test(tag) ? "" : tag));
+      for (const name of Array.from(pkg.parts.keys())) if (/\/vba(Project|Data)\.[^/]*$/i.test(name)) pkg.delete(name);
+      next = drop(next, /\/vba(Project|Data)\./i);
+      pkg.setText(this.relsPart, drop(pkg.text(this.relsPart) || "", /relationships\/vbaProject"/));
+    }
+    pkg.setText("[Content_Types].xml", next);
+  }
+
+  /** The id of a relationship, reusing an existing one: the same link or picture is written again on every save. */
+  private relFor(type: string, target: string, external: boolean): string {
+    for (const r of this.rels.values()) if (r.type === type && r.target === target && (r.mode === "External") === external) return r.id;
+    const id = `rId${this.nextRelId++}`;
+    this.rels.set(id, { id, type, target, mode: external ? "External" : null });
+    this.newRels.push(`<Relationship Id="${id}" Type="${type}" Target="${escapeXml(target)}"${external ? ' TargetMode="External"' : ""}/>`);
+    return id;
   }
 
   private flushRels(pkg: Package) {
     if (!this.newRels.length) return;
-    const relsPart = this.docDir + "/_rels/" + this.docPart.split("/").pop() + ".rels";
-    let xml = pkg.text(relsPart);
-    if (!xml) xml = XML_DECL + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>';
-    xml = xml.replace(/<\/Relationships>\s*$/, this.newRels.join("") + "</Relationships>");
-    pkg.setText(relsPart, xml);
+    const xml = pkg.text(this.relsPart) || XML_DECL + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>';
+    pkg.setText(this.relsPart, appendTo(xml, "Relationships", this.newRels.join("")));
     this.newRels = [];
   }
 
@@ -155,10 +237,9 @@ export class DocxWriter {
     let ct = pkg.text("[Content_Types].xml") || "";
     for (const m of this.newMedia) {
       pkg.set(m.part, m.bytes);
-      const re = new RegExp(`<Default\\s+Extension="${m.ext}"`, "i");
-      if (!re.test(ct)) {
-        const mime = m.ext === "jpg" || m.ext === "jpeg" ? "image/jpeg" : m.ext === "svg" ? "image/svg+xml" : "image/" + m.ext;
-        ct = ct.replace(/<Types\b[^>]*>/, (s) => s + `<Default Extension="${m.ext}" ContentType="${mime}"/>`);
+      if (!new RegExp(`<Default\\b[^>]*\\sExtension="${m.ext}"`, "i").test(ct)) {
+        const mime = mimeForExt(m.ext);
+        ct = ct.replace(/<Types\b[^>]*>/, (s) => s + `<Default Extension="${m.ext}" ContentType="${mime === "application/octet-stream" ? "image/" + m.ext : mime}"/>`);
       }
     }
     pkg.setText("[Content_Types].xml", ct);
@@ -167,25 +248,21 @@ export class DocxWriter {
 
   private flushNumbering(pkg: Package) {
     if (!ctx.newAbstractNums.length && !ctx.newNums.length) return;
-    let part = this.docDir + "/numbering.xml";
+    let part: string | null = null;
     for (const r of this.rels.values()) if (r.type === REL_TYPES.numbering) { part = resolveTarget(this.docPart, r.target); break; }
+    if (!part) { part = resolveTarget(this.docPart, "numbering.xml"); this.relFor(REL_TYPES.numbering, "numbering.xml", false); }
     let xml = pkg.text(part);
     if (!xml) {
-      xml = XML_DECL + `<w:numbering xmlns:w="${NS.w}" xmlns:r="${NS.r}"></w:numbering>`;
-      this.newRels.push(`<Relationship Id="rId${this.nextRelId++}" Type="${REL_TYPES.numbering}" Target="numbering.xml"/>`);
-      let ct = pkg.text("[Content_Types].xml") || "";
-      if (!/numbering\.xml/.test(ct)) ct = ct.replace(/<\/Types>\s*$/, `<Override PartName="/${part}" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/></Types>`);
-      pkg.setText("[Content_Types].xml", ct);
-      this.flushRels(pkg);
+      xml = `<w:numbering xmlns:w="${NS.w}" xmlns:r="${NS.r}"/>`;
+      const ct = pkg.text("[Content_Types].xml") || "";
+      if (!ct.includes(`"/${part}"`)) pkg.setText("[Content_Types].xml", appendTo(ct, "Types", `<Override PartName="/${part}" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/>`));
     }
-    const abs = ctx.newAbstractNums.map((a) => this.abstractNumXml(a)).join("");
-    const nums = ctx.newNums.map((n) => this.numXml(n)).join("");
-    // abstractNum elements must precede num elements.
-    const numIdx = xml.search(/<w:num\b/);
-    if (numIdx >= 0) xml = xml.slice(0, numIdx) + abs + xml.slice(numIdx);
-    else xml = xml.replace(/<\/w:numbering>\s*$/, abs + "</w:numbering>");
-    xml = xml.replace(/<\/w:numbering>\s*$/, nums + "</w:numbering>");
-    pkg.setText(part, xml);
+    const added = parseXml(`<w:numbering xmlns:w="${NS.w}">${ctx.newAbstractNums.map((a) => this.abstractNumXml(a)).join("")}${ctx.newNums.map((n) => this.numXml(n)).join("")}</w:numbering>`);
+    // Order in the part: abstractNum elements, num elements, numIdMacAtCleanup.
+    const numbering = parseXml(xml), root = numbering.documentElement;
+    const cleanup = child(root, NS.w, "numIdMacAtCleanup"), firstNum = child(root, NS.w, "num") || cleanup;
+    for (const el of children(added.documentElement)) root.insertBefore(numbering.importNode(el, true), el.localName === "abstractNum" ? firstNum : cleanup);
+    pkg.setText(part, XML_DECL + serialize(root));
     ctx.newAbstractNums = [];
     ctx.newNums = [];
   }
@@ -205,43 +282,56 @@ export class DocxWriter {
     return `<w:num w:numId="${n.numId}"><w:abstractNumId w:val="${n.abstractNumId}"/></w:num>`;
   }
 
-  private writeSectPr(sect: SectProps): string {
-    let el: Element;
-    if (sect.xml) el = this.frag.parse(sect.xml);
-    else el = this.frag.parse("<w:sectPr/>");
-    const order = ["headerReference", "footerReference", "footnotePr", "endnotePr", "type", "pgSz", "pgMar", "paperSrc", "pgBorders", "lnNumType", "pgNumType", "cols", "formProt", "vAlign", "noEndnote", "titlePg", "textDirection", "bidi", "rtlGutter", "docGrid", "printerSettings", "sectPrChange"];
-    const pgSz = setChild(el, "pgSz", order)!;
-    setW(pgSz, "w", sect.pgW); setW(pgSz, "h", sect.pgH);
-    if (sect.orient) setW(pgSz, "orient", sect.orient); else pgSz.removeAttributeNS(NS.w, "orient");
-    const mar = setChild(el, "pgMar", order)!;
-    setW(mar, "top", sect.marT); setW(mar, "right", sect.marR); setW(mar, "bottom", sect.marB); setW(mar, "left", sect.marL);
-    setW(mar, "header", sect.header); setW(mar, "footer", sect.footer); setW(mar, "gutter", sect.gutter);
-    return this.frag.ser(el);
+  /** The last section's properties: only what differs from the original element is patched. */
+  private writeSectPr(sect: SectProps, hadSect: boolean): string {
+    const el = this.frag.parse(sect.xml || "<w:sectPr/>");
+    const orig = parseSectPr(el, () => ""), fresh = !sect.xml && hadSect;
+    const patch = (name: string, values: Record<string, [keyof SectProps, string | number | null]>) => {
+      const changed = (key: keyof SectProps) => fresh || sect[key] !== orig[key];
+      if (!Object.values(values).some(([key]) => changed(key))) return;
+      const isNew = !child(el, NS.w, name), c = setChild(el, name, SECTPR_ORDER)!;
+      for (const [at, [key, v]] of Object.entries(values)) {
+        if (!isNew && !changed(key)) continue;
+        if (v === null) c.removeAttributeNS(NS.w, at); else setW(c, at, v);
+      }
+      c.removeAttributeNS(NS.w, "code"); // the printer's number for the old paper size
+    };
+    patch("pgSz", { w: ["pgW", sect.pgW], h: ["pgH", sect.pgH], orient: ["orient", sect.orient || null] });
+    patch("pgMar", { top: ["marT", sect.marT], right: ["marR", sect.marR], bottom: ["marB", sect.marB], left: ["marL", sect.marL], header: ["header", sect.header], footer: ["footer", sect.footer], gutter: ["gutter", sect.gutter] });
+    return sect.xml || el.firstChild ? this.frag.ser(el) : "";
   }
 
   // ---- blocks -------------------------------------------------------------
 
-  writeBlocks(fragment: { forEach(f: (n: PMNode) => void): void }): string {
+  /** Join pieces of XML, putting the content controls back around the ones that sat in them. */
+  private inSdts(items: { xml: string; sdt: SdtInfo | null }[]): string {
     let out = "";
-    let sdtId: number | null = null;
-    let sdtBuf = "";
-    let sdtInfo: any = null;
-    const flushSdt = () => {
-      if (sdtId !== null) {
-        out += `<w:sdt>${sdtInfo.pr || ""}${sdtInfo.endPr || ""}<w:sdtContent>${sdtBuf}</w:sdtContent></w:sdt>`;
-        sdtId = null; sdtBuf = ""; sdtInfo = null;
-      }
+    const open: { info: SdtInfo; buf: string }[] = [];
+    const add = (xml: string) => { if (open.length) open[open.length - 1].buf += xml; else out += xml; };
+    const close = () => {
+      const { info, buf } = open.pop()!;
+      // Something was inserted in the middle of it: the second half cannot have the same id.
+      const pr = this.sdtsWritten.has(info.id) ? info.pr.replace(/<w:id\b[^>]*\/>/, "") : info.pr;
+      this.sdtsWritten.add(info.id);
+      add(`<w:sdt>${pr}${info.endPr || ""}<w:sdtContent>${buf}</w:sdtContent></w:sdt>`);
     };
-    fragment.forEach((node) => {
-      const xml = this.writeBlock(node);
-      const sdt = node.attrs.sdt;
-      if (sdt && typeof sdt.id === "number") {
-        if (sdtId !== sdt.id) { flushSdt(); sdtId = sdt.id; sdtInfo = sdt; }
-        sdtBuf += xml;
-      } else { flushSdt(); out += xml; }
-    });
-    flushSdt();
+    for (const { xml, sdt } of items) {
+      const path: SdtInfo[] = [];
+      for (let s = sdt; s; s = s.parent) path.unshift(s);
+      let same = 0;
+      while (same < open.length && same < path.length && open[same].info.id === path[same].id) same++;
+      while (open.length > same) close();
+      for (const info of path.slice(same)) open.push({ info, buf: "" });
+      add(xml);
+    }
+    while (open.length) close();
     return out;
+  }
+
+  writeBlocks(fragment: { forEach(f: (n: PMNode) => void): void }): string {
+    const items: { xml: string; sdt: SdtInfo | null }[] = [];
+    fragment.forEach((node) => { items.push({ xml: this.writeBlock(node), sdt: node.attrs.sdt }); });
+    return this.inSdts(items);
   }
 
   writeBlock(node: PMNode): string {
@@ -282,8 +372,8 @@ export class DocxWriter {
     }
     this.patchPPr(el, orig, cur);
     const existingSect = child(el, NS.w, "sectPr");
-    if (sectPr) { if (existingSect) el.removeChild(existingSect); el.appendChild(this.frag.parse(sectPr)); }
-    else if (existingSect) el.removeChild(existingSect);
+    if (sectPr) el.insertBefore(this.frag.parse(sectPr), existingSect || child(el, NS.w, "pPrChange"));
+    if (existingSect) el.removeChild(existingSect);
     if (!el.firstChild && !el.attributes.length) return "";
     return this.frag.ser(el);
   }
@@ -309,7 +399,9 @@ export class DocxWriter {
       const setOrRemove = (name: string, v: number | string | null) => { if (v === null) sp.removeAttributeNS(NS.w, name); else setW(sp, name, v); };
       setOrRemove("before", n(c.spBefore)); setOrRemove("after", n(c.spAfter));
       setOrRemove("line", n(c.spLine)); setOrRemove("lineRule", c.spLine !== undefined && c.spLine !== null ? (c.spLineRule || "auto") : null);
-      setOrRemove("beforeAutospacing", c.spBeforeAuto ? "1" : null); setOrRemove("afterAutospacing", c.spAfterAuto ? "1" : null);
+      // An explicit "0" matters: it switches off what the style says.
+      const auto = (v: boolean | undefined) => (v === undefined ? null : v ? "1" : "0");
+      setOrRemove("beforeAutospacing", auto(c.spBeforeAuto)); setOrRemove("afterAutospacing", auto(c.spAfterAuto));
       if (!sp.attributes.length) el.removeChild(sp);
     }
     if (n(c.numId) !== n(o.numId) || n(c.ilvl) !== n(o.ilvl)) {
@@ -392,49 +484,58 @@ export class DocxWriter {
 
   writeInlines(node: PMNode): string {
     let out = "";
-    // Group by hyperlink mark, then by run mark.
-    let curLink: Mark | null = null;
-    let linkBuf = "";
+    // Group by hyperlink mark, then by wrapper (tracked insertion, ...), then by run mark.
+    let curLink: Mark | null = null, curWrap: Mark | null = null;
+    let linkBuf = "", wrapBuf = "";
     let runMark: Mark | undefined | null = null;
     let runBuf = "";
     let runOpen = false;
-    const emit = (s: string) => { if (curLink) linkBuf += s; else out += s; };
+    const emit = (s: string) => { if (curWrap) wrapBuf += s; else if (curLink) linkBuf += s; else out += s; };
     const flushRun = () => { if (runOpen) { emit(`<w:r>${this.rPrFor(runMark || undefined)}${runBuf}</w:r>`); runOpen = false; runBuf = ""; runMark = null; } };
-    const flushLink = () => {
+    const flushWrap = () => {
       flushRun();
+      if (!curWrap) return;
+      const s = enclose(curWrap.attrs.open, wrapBuf);
+      curWrap = null; wrapBuf = "";
+      emit(s);
+    };
+    const flushLink = () => {
+      flushWrap();
       if (curLink) {
         const attrs = this.linkAttrs(curLink);
-        out += `<w:hyperlink ${attrs}>${linkBuf}</w:hyperlink>`;
+        out += attrs === null ? linkBuf : `<w:hyperlink ${attrs}>${linkBuf}</w:hyperlink>`;
         curLink = null; linkBuf = "";
       }
     };
-    const rprType = schema.marks.rpr, linkType = schema.marks.link;
+    const { rpr: rprType, link: linkType, wrap: wrapType } = schema.marks;
+    const sameMark = (a: Mark | null, b: Mark | null) => a === b || !!(a && b && a.eq(b));
     node.forEach((child) => {
-      const link = linkType.isInSet(child.marks) || null;
-      if (!(link === curLink || (link && curLink && link.eq(curLink)))) { flushLink(); curLink = link; }
+      const link = linkType.isInSet(child.marks) || null, wrap = wrapType.isInSet(child.marks) || null;
+      if (!sameMark(link, curLink)) { flushLink(); curLink = link; }
+      if (!sameMark(wrap, curWrap)) { flushWrap(); curWrap = wrap; }
       const rm = rprType.isInSet(child.marks);
       const t = child.type;
       if (t === schema.nodes.text || t === schema.nodes.tab) {
         if (!runOpen || !(rm === runMark || (rm && runMark && rm.eq(runMark)))) { flushRun(); runOpen = true; runMark = rm; }
-        runBuf += t === schema.nodes.tab ? "<w:tab/>" : this.textXml(child.text || "");
+        runBuf += t === schema.nodes.tab ? child.attrs.raw || "<w:tab/>" : this.textXml(child.text || "");
         return;
       }
       flushRun();
       if (t === schema.nodes.hard_break) {
         const kind = child.attrs.kind;
-        const br = kind === "page" ? '<w:br w:type="page"/>' : kind === "column" ? '<w:br w:type="column"/>' : child.attrs.clear ? `<w:br w:clear="${child.attrs.clear}"/>` : "<w:br/>";
+        const br = kind === "page" ? '<w:br w:type="page"/>' : kind === "column" ? '<w:br w:type="column"/>' : child.attrs.clear ? `<w:br w:type="textWrapping" w:clear="${child.attrs.clear}"/>` : "<w:br/>";
         emit(`<w:r>${this.rPrFor(rm)}${br}</w:r>`);
       } else if (t === schema.nodes.image) {
         emit(`<w:r>${this.rPrFor(rm)}${this.imageXml(child)}</w:r>`);
       } else if (t === schema.nodes.textbox) {
-        emit(`<w:r>${this.rPrFor(rm)}${this.textboxXml(child)}</w:r>`);
+        emit(`<w:r>${rm ? this.rPrFor(rm) : child.attrs.rPr || ""}${this.textboxXml(child)}</w:r>`);
       } else if (t === schema.nodes.math) {
         // Word stores equations as OMML; until that converter exists the TeX source is kept as
         // text, in the $…$ form Markdown uses, so nothing is lost when the file is reopened.
         const a = child.attrs;
         emit(`<w:r>${this.rPrFor(rm)}${this.textXml(a.display ? `$$${a.tex}$$` : `$${a.tex}$`)}</w:r>`);
       } else if (t === schema.nodes.opaque_inline) {
-        emit(child.attrs.xml || "");
+        emit(child.attrs.kind === "sym" ? `<w:r>${this.rPrFor(rm)}${child.attrs.xml}</w:r>` : child.attrs.xml || "");
       }
     });
     flushLink();
@@ -455,13 +556,37 @@ export class DocxWriter {
     return out;
   }
 
-  private linkAttrs(mark: Mark): string {
+  private linkAttrs(mark: Mark): string | null {
     const a = mark.attrs;
-    if (a.raw) return a.raw;
-    if (a.anchor) return `w:anchor="${escapeXml(a.anchor)}" w:history="1"`;
-    const id = `rId${this.nextRelId++}`;
-    this.newRels.push(`<Relationship Id="${id}" Type="${REL_TYPES.hyperlink}" Target="${escapeXml(a.href || "")}" TargetMode="External"/>`);
-    return `r:id="${id}" w:history="1"`;
+    if (a.raw !== null) return a.raw;
+    const href = String(a.href || "").trim();
+    const anchor = a.anchor || (/^#./.test(href) ? href.slice(1) : null);
+    if (anchor) return `w:anchor="${escapeXml(anchor)}" w:history="1"`;
+    if (!href) return null;
+    // Spaces are not allowed in a relationship target.
+    return `r:id="${this.relFor(REL_TYPES.hyperlink, href.replace(/\s/g, encodeURIComponent), true)}" w:history="1"`;
+  }
+
+  /** Relationship id for the bytes of a picture that was inserted here, adding the part when it is new. */
+  private mediaRel(media: { bytes: Uint8Array; ext?: string }): string {
+    const ext = (media.ext || "png").toLowerCase(), bytes = media.bytes;
+    const same = (b: Uint8Array | undefined) => !!b && b.length === bytes.length && b.every((v, i) => v === bytes[i]);
+    for (const m of this.newMedia) if (m.ext === ext && same(m.bytes)) return m.rId;
+    // After a save the picture is in the package but the node still carries its bytes.
+    for (const r of this.rels.values()) {
+      if (r.type !== REL_TYPES.image || r.mode === "External" || !r.target.toLowerCase().endsWith("." + ext)) continue;
+      if (same(this.loaded.pkg.get(resolveTarget(this.docPart, r.target)))) return r.id;
+    }
+    const target = `media/image${this.mediaCounter++}.${ext}`, rId = this.relFor(REL_TYPES.image, target, false);
+    this.newMedia.push({ part: resolveTarget(this.docPart, target), bytes, ext, rId });
+    return rId;
+  }
+
+  private newDocPrId(): number {
+    let id = this.docPrIds.size + 1;
+    while (this.docPrIds.has(id)) id++;
+    this.docPrIds.add(id);
+    return id;
   }
 
   private imageXml(node: PMNode): string {
@@ -470,8 +595,9 @@ export class DocxWriter {
     if (a.raw) {
       let raw: string = a.raw;
       if (a.origW !== null && (Math.abs(a.w - a.origW) > 0.5 || Math.abs(a.h - a.origH) > 0.5)) {
-        raw = raw.replace(/<wp:extent\s+cx="\d+"\s+cy="\d+"/, `<wp:extent cx="${cx}" cy="${cy}"`);
-        raw = raw.replace(/<a:ext\s+cx="\d+"\s+cy="\d+"\/>/, `<a:ext cx="${cx}" cy="${cy}"/>`);
+        const sized = (tag: string) => tag.replace(/\bcx="[^"]*"/, `cx="${cx}"`).replace(/\bcy="[^"]*"/, `cy="${cy}"`);
+        raw = raw.replace(/<wp:extent\b[^>]*>/, sized);
+        raw = raw.replace(/<a:ext\b[^>]*\bc[xy]="[^>]*>/, sized);
         raw = raw.replace(/(<v:shape\b[^>]*style=")([^"]*)"/, (_m, p1, style) => {
           const st = style.replace(/width:[^;]+/, `width:${fmt(a.w * 0.75)}pt`).replace(/height:[^;]+/, `height:${fmt(a.h * 0.75)}pt`);
           return `${p1}${st}"`;
@@ -480,26 +606,21 @@ export class DocxWriter {
       return raw;
     }
     // New image: add media + relationship.
-    let rId = a.rId as string | null;
-    if (!rId && a.media) {
-      const ext = (a.media.ext || "png").toLowerCase().replace("jpeg", "jpeg");
-      const part = `${this.docDir}/media/image${this.mediaCounter++}.${ext}`;
-      this.newMedia.push({ part, bytes: a.media.bytes, ext });
-      rId = `rId${this.nextRelId++}`;
-      this.newRels.push(`<Relationship Id="${rId}" Type="${REL_TYPES.image}" Target="media/${part.split("/").pop()}"/>`);
+    let blip = a.rId ? `r:embed="${a.rId}"` : "";
+    if (!blip && a.media) blip = `r:embed="${this.mediaRel(a.media)}"`;
+    if (!blip) {
+      // Copied from this document (only the address survives the clipboard), or from a web page.
+      for (const [id, m] of this.loaded.media) if (m.url === a.src) { blip = `r:embed="${id}"`; break; }
+      if (!blip && /^https?:/i.test(a.src)) blip = `r:link="${this.relFor(REL_TYPES.image, a.src, true)}"`;
     }
-    if (!rId) return "";
-    const id = this.nextDocPrId++;
-    const name = escapeXml(a.name || `Picture ${id}`);
-    return `<w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="${cx}" cy="${cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:docPr id="${id}" name="${name}"/><wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect="1"/></wp:cNvGraphicFramePr><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="0" name="${name}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="${rId}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing>`;
+    if (!blip) return "";
+    const id = this.newDocPrId();
+    const name = escapeXml(a.name || `Picture ${id}`), descr = a.alt && a.alt !== a.name ? ` descr="${escapeXml(a.alt)}"` : "";
+    return `<w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="${cx}" cy="${cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:docPr id="${id}" name="${name}"${descr}/><wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect="1"/></wp:cNvGraphicFramePr><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="0" name="${name}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip ${blip}/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing>`;
   }
 
   private textboxXml(node: PMNode): string {
-    const raw: string = node.attrs.raw || "";
-    const content = this.writeBlocks(node.content);
-    if (!raw) return "";
-    // Replace every txbxContent body (DrawingML choice and VML fallback) with the edited content.
-    return raw.replace(/<w:txbxContent>[\s\S]*?<\/w:txbxContent>|<w:txbxContent\/>/g, `<w:txbxContent>${content}</w:txbxContent>`);
+    return node.attrs.raw ? fillTextboxes(node.attrs.raw, this.writeCellBlocks(node)) : "";
   }
 
   // ---- tables -------------------------------------------------------------
@@ -522,53 +643,45 @@ export class DocxWriter {
       }
     }
     while (grid.length < map.width) grid.push(grid[grid.length - 1] || 1000);
-    let out = "<w:tbl>" + this.buildTblPr(node.attrs.tblPr, props);
-    out += "<w:tblGrid>" + grid.slice(0, map.width).map((w) => `<w:gridCol w:w="${w}"/>`).join("") + "</w:tblGrid>";
-    // Track vertical merges: pending[col] = {remaining rows, span, tcPrs, index}
-    const pending = new Map<number, { rows: number; span: number; tcPrs: string[]; i: number; width: number }>();
+    const sum = (g: number[], col: number, span: number) => g.slice(col, col + span).reduce((a, b) => a + b, 0);
+    // Were these columns resized (or added, or removed) here? If not the cells keep their own w:tcW,
+    // which need not agree with the grid: Word goes by the cells.
+    const file = node.attrs.grid as number[] | null;
+    const resized = (col: number, span: number) => !file || file.length !== map.width || Math.abs(sum(file, col, span) - sum(grid, col, span)) > 10;
+    // Track vertical merges: pending[col] = {remaining rows, span, raw continuation cells, index}
+    const pending = new Map<number, { rows: number; span: number; tcs: string[]; i: number; width: number; resized: boolean }>();
+    const rows: { xml: string; sdt: SdtInfo | null }[] = [];
     node.forEach((row) => {
+      const done = (xml: string) => { rows.push({ xml: this.marker(row.attrs.pre) + xml + this.marker(row.attrs.post), sdt: row.attrs.sdt }); };
       // An unchanged row is copied verbatim unless it takes part in a vertical merge,
       // which needs the continuation bookkeeping below.
       let spans = pending.size > 0;
       row.forEach((cell) => { if ((cell.attrs.rowspan as number) > 1) spans = true; });
-      const rawRow = spans ? null : this.verbatim(row);
-      if (rawRow !== null) { out += rawRow; return; }
-      out += "<w:tr>" + (row.attrs.trPr || "");
+      const rawRow = spans || this.hasHiddenCell(row) ? null : this.verbatim(row);
+      if (rawRow !== null) { done(rawRow); return; }
+      const cells: { xml: string; sdt: SdtInfo | null }[] = [];
+      const gaps = this.rowGaps(row, pending);
       let col = 0;
       const emitPending = () => {
         const p = pending.get(col);
         if (!p) return false;
-        const rawTcPr = p.tcPrs[p.i];
-        let tcPr: string;
-        if (rawTcPr) {
-          const el = this.frag.parse(rawTcPr);
-          const cp = parseTcPr(el);
-          if (cp.vMerge !== "continue") { const vm = setChild(el, "vMerge", TCPR_ORDER)!; for (const at of Array.from(vm.attributes)) vm.removeAttribute(at.name); }
-          tcPr = this.frag.ser(el);
-        } else {
-          tcPr = `<w:tcPr><w:tcW w:w="${p.width}" w:type="dxa"/>${p.span > 1 ? `<w:gridSpan w:val="${p.span}"/>` : ""}<w:vMerge/></w:tcPr>`;
-        }
-        out += `<w:tc>${tcPr}<w:p/></w:tc>`;
+        cells.push({ xml: this.continuationCell(p.tcs[p.i], p), sdt: null });
         p.i++; p.rows--;
         if (p.rows <= 0) pending.delete(col);
         col += p.span;
         return true;
       };
-      row.forEach((cell) => {
+      row.forEach((cell, _off, i) => {
         while (emitPending()) { /* continuation cells before this one */ }
         const cprops = cell.attrs.props as CellProps;
-        const span = cell.attrs.colspan as number;
-        const width = grid.slice(col, col + span).reduce((a, b) => a + b, 0);
-        if ((cprops as any).pad && cell.textContent === "" && cell.attrs.tcPr === null) {
-          // Padding cell (not in the original): only write it if the row would otherwise be shorter than the grid
-          // — Word tolerates short rows, so skip it.
-          col += span;
-          return;
+        const span = cell.attrs.colspan as number, rowspan = cell.attrs.rowspan as number;
+        const width = sum(grid, col, span), changed = resized(col, span);
+        // Padding cells (not in the original) at the ends of the row: Word tolerates short rows, so skip them.
+        if (i >= gaps.first && i < gaps.last) {
+          const xml = `<w:tc>${this.buildTcPr(cell.attrs.tcPr, cprops, span, rowspan, width, changed)}${this.writeCellBlocks(cell)}</w:tc>`;
+          cells.push({ xml: this.marker(cell.attrs.pre) + xml + this.marker(cell.attrs.post), sdt: cell.attrs.sdt });
         }
-        out += "<w:tc>" + this.buildTcPr(cell.attrs.tcPr, cprops, span, cell.attrs.rowspan as number, width);
-        const inner = this.writeBlocks(cell.content);
-        out += (inner || "<w:p/>") + "</w:tc>";
-        if ((cell.attrs.rowspan as number) > 1) pending.set(col, { rows: cell.attrs.rowspan - 1, span, tcPrs: cell.attrs.vmergeTcPr || [], i: 0, width });
+        if (rowspan > 1) pending.set(col, { rows: rowspan - 1, span, tcs: cell.attrs.vmergeTcPr || [], i: 0, width, resized: changed });
         col += span;
       });
       while (col < map.width && emitPending()) { /* trailing continuation cells */ }
@@ -576,9 +689,69 @@ export class DocxWriter {
       for (const [c] of Array.from(pending.entries()).sort((a, b) => a[0] - b[0])) {
         if (c >= col) { col = c; emitPending(); }
       }
-      out += "</w:tr>";
+      done(`<w:tr>${row.attrs.tblPrEx || ""}${this.buildTrPr(row.attrs.trPr, gaps)}${this.inSdts(cells)}</w:tr>`);
     });
-    return out + "</w:tbl>";
+    const gridXml = grid.slice(0, map.width).map((w) => `<w:gridCol w:w="${w}"/>`).join("");
+    return `<w:tbl>${this.buildTblPr(node.attrs.tblPr, props)}<w:tblGrid>${gridXml}</w:tblGrid>${this.inSdts(rows)}</w:tbl>`;
+  }
+
+  /** Range markers kept next to a row or cell; once only, since commands that copy a cell copy them too. */
+  private marker(xml: string | null): string {
+    if (!xml || this.markersWritten.has(xml)) return "";
+    this.markersWritten.add(xml);
+    return xml;
+  }
+
+  /** The blocks of a cell or text box. Word calls the file corrupt when the last one is not a paragraph. */
+  private writeCellBlocks(node: PMNode): string {
+    let last: PMNode | null = null;
+    node.forEach((b) => { if (b.type !== schema.nodes.opaque_block || b.attrs.label) last = b; });
+    return this.writeBlocks(node.content) + (last && (last as PMNode).type === schema.nodes.paragraph ? "" : "<w:p/>");
+  }
+
+  /** A cell hidden under the vertical merge above it: the original one where there is one. */
+  private continuationCell(raw: string | undefined, p: { span: number; width: number; resized: boolean }): string {
+    const tc = this.frag.parse(raw || "<w:tc><w:p/></w:tc>");
+    let pr = child(tc, NS.w, "tcPr");
+    if (!pr) { pr = wEl(tc.ownerDocument!, "tcPr"); tc.insertBefore(pr, tc.firstChild); }
+    this.patchTcSize(pr, parseTcPr(pr), p.span, p.width, p.resized || !raw);
+    const vm = setChild(pr, "vMerge", TCPR_ORDER)!;
+    if (wattr(vm, "val") === "restart") vm.removeAttributeNS(NS.w, "val");
+    return this.frag.ser(tc);
+  }
+
+  /** Does the original of this row hold the hidden part of a merged cell? The row does not show it, so it can be gone meanwhile. */
+  private hasHiddenCell(row: PMNode): boolean {
+    const el = this.loaded.origEls[row.attrs.src];
+    return !!el && Array.from(el.getElementsByTagNameNS(NS.w, "vMerge")).some((v) => wattr(v, "val") !== "restart");
+  }
+
+  /**
+   * The filler cells at both ends of a row: cells `first` up to `last` are real, the others cover `before` and
+   * `after` columns. Where a merged cell from above (`pending`) reaches the end, there is no gap but a blank cell.
+   */
+  private rowGaps(row: PMNode, pending: Map<number, { span: number }>): { first: number; last: number; before: number; after: number } {
+    let first = 0, last = row.childCount, before = 0, after = 0, end = 0;
+    const cols: number[] = [];
+    const skip = () => { for (let p = pending.get(end); p; p = pending.get(end)) end += p.span; };
+    row.forEach((cell) => { skip(); cols.push(end); end += cell.attrs.colspan; });
+    const from = Math.min(...pending.keys()), to = Math.max(...pending.keys());
+    if (/gridBefore/.test(row.attrs.trPr || "")) while (first < last && cols[first] < from && isBlankPad(row.child(first))) before += row.child(first++).attrs.colspan;
+    while (last > first && cols[last - 1] > to && isBlankPad(row.child(last - 1))) after += row.child(--last).attrs.colspan;
+    return { first, last, before, after };
+  }
+
+  /** Row properties, with w:gridBefore/w:gridAfter as wide as the gaps are now. */
+  private buildTrPr(raw: string | null, gaps: { before: number; after: number }): string {
+    if (!raw || !/gridBefore|gridAfter/.test(raw)) return raw || "";
+    const el = this.frag.parse(raw);
+    for (const [name, widthName, span] of [["gridBefore", "wBefore", gaps.before], ["gridAfter", "wAfter", gaps.after]] as const) {
+      const c = child(el, NS.w, name);
+      if (!c || parseInt(wattr(c, "val") || "0", 10) === span) continue;
+      setValEl(el, name, TRPR_ORDER, span || null);
+      setChild(el, widthName, TRPR_ORDER, true);
+    }
+    return this.frag.ser(el);
   }
 
   private buildTblPr(raw: string | null, cur: TableProps): string {
@@ -587,9 +760,9 @@ export class DocxWriter {
     else el = this.frag.parse("<w:tblPr/>");
     const O = TBLPR_ORDER;
     if ((cur.tblStyle || null) !== (orig.tblStyle || null)) setValEl(el, "tblStyle", O, cur.tblStyle || null);
-    if (!child(el, NS.w, "tblW")) { const w = setChild(el, "tblW", O)!; setW(w, "w", cur.width?.w ?? 0); setW(w, "type", cur.width?.type ?? "auto"); }
+    if (!raw) { const w = setChild(el, "tblW", O)!; setW(w, "w", cur.width?.w ?? 0); setW(w, "type", cur.width?.type ?? "auto"); }
     if ((cur.jc || null) !== (orig.jc || null)) setValEl(el, "jc", O, cur.jc || null);
-    if (cur.borders !== orig.borders && cur.borders) {
+    if (cur.borders && JSON.stringify(cur.borders) !== JSON.stringify(orig.borders)) {
       const tb = setChild(el, "tblBorders", O)!;
       while (tb.firstChild) tb.removeChild(tb.firstChild);
       for (const name of ["top", "left", "bottom", "right", "insideH", "insideV"] as const) { const b = cur.borders[name]; if (b) tb.appendChild(borderEl(el.ownerDocument!, name, b)); }
@@ -598,14 +771,19 @@ export class DocxWriter {
     return this.frag.ser(el);
   }
 
-  private buildTcPr(raw: string | null, cur: CellProps, span: number, rowspan: number, width: number): string {
+  /** Width and column span of a cell; the width only when the cell is new or its columns changed. */
+  private patchTcSize(el: Element, orig: CellProps, span: number, width: number, resized: boolean) {
+    const sameSpan = span === (orig.gridSpan || 1);
+    if ((resized || !sameSpan) && (!orig.width || orig.width.type !== "dxa" || Math.abs(orig.width.w - width) > 10)) { const w = setChild(el, "tcW", TCPR_ORDER)!; setW(w, "w", width); setW(w, "type", "dxa"); }
+    if (!sameSpan) setValEl(el, "gridSpan", TCPR_ORDER, span > 1 ? span : null);
+  }
+
+  private buildTcPr(raw: string | null, cur: CellProps, span: number, rowspan: number, width: number, resized: boolean): string {
     let el: Element, orig: CellProps = {};
     if (raw) { el = this.frag.parse(raw); orig = parseTcPr(el); }
     else el = this.frag.parse("<w:tcPr/>");
     const O = TCPR_ORDER;
-    if (!child(el, NS.w, "tcW")) { const w = setChild(el, "tcW", O)!; setW(w, "w", width); setW(w, "type", "dxa"); }
-    else if (orig.width && orig.width.type === "dxa" && Math.abs(orig.width.w - width) > 10) { const w = child(el, NS.w, "tcW")!; setW(w, "w", width); }
-    if (span !== (orig.gridSpan || 1)) setValEl(el, "gridSpan", O, span > 1 ? span : null);
+    this.patchTcSize(el, orig, span, width, resized || !raw);
     if (rowspan > 1) { const vm = setChild(el, "vMerge", O)!; setW(vm, "val", "restart"); }
     else if (orig.vMerge) setChild(el, "vMerge", O, true);
     if ((cur.shd ?? null) !== (orig.shd ?? null)) {
@@ -617,8 +795,9 @@ export class DocxWriter {
   }
 }
 
-export function writeDocx(loaded: LoadedDoc, doc: PMNode): Uint8Array {
-  return new DocxWriter(loaded).write(doc);
+/** `ext` is the extension the file is going to have, when it may differ from the one it was opened with. */
+export function writeDocx(loaded: LoadedDoc, doc: PMNode, ext?: string): Uint8Array {
+  return new DocxWriter(loaded).write(doc, ext);
 }
 
 export { parseRels, wattr };

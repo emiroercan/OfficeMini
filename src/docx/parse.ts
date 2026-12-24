@@ -2,7 +2,7 @@
 // raw XML on the nodes so it can be written back untouched.
 import { Node as PMNode } from "prosemirror-model";
 import { schema, SectProps, DEFAULT_SECT, clearCssCaches } from "../schema";
-import { NS, parseXml, child, children, wattr, wint, attr, serialize, rootNamespaceDecls, runText, descendant, NO_BREAK_HYPHEN, SOFT_HYPHEN } from "./xml";
+import { NS, parseXml, child, children, wattr, wint, attr, onOff, serialize, escapeXml, rootNamespaceDecls, runText, descendant, descendants, NO_BREAK_HYPHEN, SOFT_HYPHEN } from "./xml";
 import { Package, parseRels, resolveTarget, Relationship, mimeForExt, REL_TYPES } from "./zip";
 import { DocContext, setContext } from "./styles";
 import { parsePPr, parseRPr, parseTblPr, parseTrPr, parseTcPr, ParaProps, RunProps, CellProps } from "./props";
@@ -85,7 +85,23 @@ export function mapSymbolChar(font: string | null | undefined, ch: string): stri
 
 type Json = any;
 
-interface FieldState { depth: number; buf: Element[]; instr: string; result: string; inResult: boolean; }
+/** `buf`: the elements of the field so far, each with the marks of what surrounds it. */
+interface FieldState { depth: number; buf: { el: Element; marks: Json[] }[]; instr: string; result: string; inResult: boolean; }
+
+/** Put start tags (outermost first) and their end tags around some XML. */
+export function enclose(open: string[], xml: string): string {
+  return open.join("") + xml + open.map((o) => `</${/^<([^\s>]+)/.exec(o)![1]}>`).reverse().join("");
+}
+
+/** A content control (w:sdt) around blocks, rows or cells; `parent` is the one it sits in. */
+export interface SdtInfo { id: number; pr: string; endPr: string; parent: SdtInfo | null; }
+
+/** A w:tr or w:tc with what surrounds it. */
+interface Slot { el: Element; sdt: SdtInfo | null; pre: string | null; post: string | null; }
+
+const MATH_NS = "http://schemas.openxmlformats.org/officeDocument/2006/math";
+const RANGE_MARKER = /^(bookmark|commentRange|perm|moveFromRange|moveToRange|customXml(Ins|Del|MoveFrom|MoveTo)Range)(Start|End)$/;
+const MAX_SPAN = 1000; // Word stops at 63 columns; an absurd w:gridSpan must not hang the parser
 
 class BodyParser {
   private sdtCounter = 0;
@@ -107,14 +123,22 @@ class BodyParser {
 
   // ---- blocks -------------------------------------------------------------
 
-  parseBlocks(container: Element, inTable: boolean, tblStyle: string | null, sdt: Json | null): Json[] {
+  private sdtInfo(el: Element, parent: SdtInfo | null): SdtInfo {
+    const pr = child(el, NS.w, "sdtPr"), endPr = child(el, NS.w, "sdtEndPr");
+    return { id: ++this.sdtCounter, pr: pr ? this.ser(pr) : "", endPr: endPr ? this.ser(endPr) : "", parent };
+  }
+
+  parseBlocks(container: Element, inTable: boolean, tblStyle: string | null, sdt: SdtInfo | null): Json[] {
     const out: Json[] = [];
     for (const el of children(container)) this.parseBlock(el, out, inTable, tblStyle, sdt);
     return out;
   }
 
-  parseBlock(el: Element, out: Json[], inTable: boolean, tblStyle: string | null, sdt: Json | null) {
+  parseBlock(el: Element, out: Json[], inTable: boolean, tblStyle: string | null, sdt: SdtInfo | null) {
+    const opaque = (label: string) => { out.push({ type: "opaque_block", attrs: { xml: this.ser(el), label, sdt } }); };
     if (el.namespaceURI === NS.w) {
+      // Block-level markers: keep as opaque, rendered invisibly.
+      if (RANGE_MARKER.test(el.localName)) { opaque(""); return; }
       switch (el.localName) {
         case "p": out.push(this.parseParagraph(el, inTable, tblStyle, sdt)); return;
         case "tbl": out.push(this.parseTable(el, sdt)); return;
@@ -122,9 +146,7 @@ class BodyParser {
         case "tcPr": case "trPr": case "tblPr": case "tblGrid": case "tblPrEx": case "pPr": return; // properties, handled by their owners
         case "sdt": {
           const content = child(el, NS.w, "sdtContent");
-          const pr = child(el, NS.w, "sdtPr");
-          const endPr = child(el, NS.w, "sdtEndPr");
-          const info = { id: ++this.sdtCounter, pr: pr ? this.ser(pr) : "", endPr: endPr ? this.ser(endPr) : "" };
+          const info = this.sdtInfo(el, sdt);
           if (content) {
             const before = out.length;
             for (const c of children(content)) this.parseBlock(c, out, inTable, tblStyle, info);
@@ -135,17 +157,11 @@ class BodyParser {
         case "customXml": {
           const before = out.length;
           for (const c of children(el)) this.parseBlock(c, out, inTable, tblStyle, sdt);
-          if (out.length === before) out.push({ type: "opaque_block", attrs: { xml: this.ser(el), label: "Custom XML (preserved)" } });
+          if (out.length === before) opaque("Custom XML (preserved)");
           return;
         }
-        case "bookmarkStart": case "bookmarkEnd": case "commentRangeStart": case "commentRangeEnd":
-        case "permStart": case "permEnd": case "proofErr":
-          // Block-level markers: keep as opaque, rendered invisibly.
-          if (el.localName !== "proofErr") out.push({ type: "opaque_block", attrs: { xml: this.ser(el), label: "" } });
-          return;
-        case "altChunk":
-          out.push({ type: "opaque_block", attrs: { xml: this.ser(el), label: "Embedded content (altChunk) preserved" } });
-          return;
+        case "customXmlPr": case "proofErr": return;
+        case "altChunk": opaque("Embedded content (altChunk) preserved"); return;
       }
     }
     if (el.namespaceURI === NS.mc && el.localName === "AlternateContent") {
@@ -153,14 +169,14 @@ class BodyParser {
       if (choice) for (const c of children(choice)) this.parseBlock(c, out, inTable, tblStyle, sdt);
       return;
     }
-    out.push({ type: "opaque_block", attrs: { xml: this.ser(el), label: `Unsupported element <${el.nodeName}> (preserved)` } });
+    opaque(`Unsupported element <${el.nodeName}> (preserved)`);
   }
 
-  emptyParagraph(inTable: boolean, tblStyle: string | null, sdt: Json | null): Json {
+  emptyParagraph(inTable: boolean, tblStyle: string | null, sdt: SdtInfo | null): Json {
     return { type: "paragraph", attrs: { pPr: null, props: {}, inTable, tblStyle, sdt, sectPr: null } };
   }
 
-  parseParagraph(p: Element, inTable: boolean, tblStyle: string | null, sdt: Json | null): Json {
+  parseParagraph(p: Element, inTable: boolean, tblStyle: string | null, sdt: SdtInfo | null): Json {
     const pPrEl = child(p, NS.w, "pPr");
     const props: ParaProps = pPrEl ? parsePPr(pPrEl, this.ctx.theme) : {};
     let sectPr: string | null = null;
@@ -195,58 +211,65 @@ class BodyParser {
     return extra.length ? [...extra, m] : [m];
   }
 
-  parseInline(el: Element, out: Json[], linkMarks: Json[], field: FieldState) {
+  /** `<w:x attr="...">` of an element, for putting it back around edited content. */
+  private attrString(el: Element): string { return Array.from(el.attributes).map((a) => `${a.name}="${escapeXml(a.value)}"`).join(" "); }
+
+  /** Marks for the content of a wrapper that is not shown; the writer puts the wrapper back around it. */
+  private wrapMarks(el: Element, marks: Json[]): Json[] {
+    const at = this.attrString(el);
+    const pr = child(el, NS.w, el.localName + "Pr"); // smartTagPr, customXmlPr
+    const open = `<${el.nodeName}${at ? " " + at : ""}>${pr ? this.ser(pr) : ""}`;
+    const cur = marks.find((m) => m.type === "wrap");
+    return [...marks.filter((m) => m !== cur), { type: "wrap", attrs: { open: [...(cur ? cur.attrs.open : []), open] } }];
+  }
+
+  /** `marks` are those of the elements around (hyperlink, wrappers); every node made here carries them. */
+  parseInline(el: Element, out: Json[], marks: Json[], field: FieldState) {
     // Inside a complex field everything is buffered verbatim.
     if (field.depth > 0 && !this.containsFieldChar(el)) {
-      field.buf.push(el);
+      field.buf.push({ el, marks });
       if (field.inResult) field.result += runText(el);
       else field.instr += this.instrText(el);
+      // The end of the field can sit in a wrapper (a tracked insertion, a content control).
+      for (const f of descendants(el, NS.w, "fldChar")) { const type = wattr(f, "fldCharType"); field.depth += type === "begin" ? 1 : type === "end" ? -1 : 0; }
+      if (field.depth <= 0) this.flushField(field, out);
       return;
     }
+    const opaque = (attrs: Json) => { out.push({ type: "opaque_inline", attrs: { xml: this.ser(el), text: "", ...attrs }, marks }); };
     if (el.namespaceURI === NS.w) {
+      if (RANGE_MARKER.test(el.localName)) { opaque({ kind: "marker" }); return; }
       switch (el.localName) {
-        case "r": this.parseRun(el, out, linkMarks, field); return;
+        case "r": this.parseRun(el, out, marks, field); return;
         case "hyperlink": {
           const rid = attr(el, NS.r, "id");
           const rel = rid ? this.rels.get(rid) : undefined;
           const anchor = wattr(el, "anchor");
-          const attrsStr = Array.from(el.attributes).map((a) => `${a.name}="${a.value.replace(/"/g, "&quot;")}"`).join(" ");
-          const mark = { type: "link", attrs: { href: rel ? rel.target : anchor ? "#" + anchor : "", rId: rid, anchor, tooltip: wattr(el, "tooltip"), raw: attrsStr } };
-          for (const c of children(el)) this.parseInline(c, out, [mark], field);
+          const mark = { type: "link", attrs: { href: rel ? rel.target : anchor ? "#" + anchor : "", rId: rid, anchor, tooltip: wattr(el, "tooltip"), raw: this.attrString(el) } };
+          for (const c of children(el)) this.parseInline(c, out, [mark, ...marks], field);
           return;
         }
-        case "fldSimple": {
-          const instr = wattr(el, "instr") || "";
-          out.push({ type: "opaque_inline", attrs: { xml: this.ser(el), text: runText(el), kind: "field", field: instr.trim() } });
-          return;
-        }
+        case "fldSimple": opaque({ text: runText(el), kind: "field", field: (wattr(el, "instr") || "").trim() }); return;
         case "sdt": {
           const content = child(el, NS.w, "sdtContent");
-          out.push({ type: "opaque_inline", attrs: { xml: this.ser(el), text: content ? runText(content) : "", kind: "sdt" } });
+          opaque({ text: content ? runText(content) : "", kind: "sdt" });
           return;
         }
-        case "smartTag": case "customXml": case "ins": case "moveTo": case "dir": case "bdo":
-          for (const c of children(el)) this.parseInline(c, out, linkMarks, field);
+        case "smartTag": case "customXml": case "ins": case "moveTo": case "dir": case "bdo": {
+          const inner = this.wrapMarks(el, marks);
+          for (const c of children(el)) this.parseInline(c, out, inner, field);
           return;
-        case "del": case "moveFrom":
-          out.push({ type: "opaque_inline", attrs: { xml: this.ser(el), text: "", kind: "marker" } });
-          return;
-        case "proofErr": return;
-        case "bookmarkStart": case "bookmarkEnd": case "commentRangeStart": case "commentRangeEnd":
-        case "permStart": case "permEnd": case "moveFromRangeStart": case "moveFromRangeEnd":
-        case "moveToRangeStart": case "moveToRangeEnd": case "customXmlInsRangeStart": case "customXmlInsRangeEnd":
-          out.push({ type: "opaque_inline", attrs: { xml: this.ser(el), text: "", kind: "marker" } });
-          return;
-        case "pPr": return;
+        }
+        case "del": case "moveFrom": opaque({ kind: "marker" }); return;
+        case "pPr": case "proofErr": case "smartTagPr": case "customXmlPr": return;
       }
     }
     if (el.namespaceURI === NS.mc && el.localName === "AlternateContent") {
       const choice = child(el, NS.mc, "Choice") || child(el, NS.mc, "Fallback");
-      if (choice) for (const c of children(choice)) this.parseInline(c, out, linkMarks, field);
+      if (choice) for (const c of children(choice)) this.parseInline(c, out, marks, field);
       return;
     }
-    // Math (m:oMath, m:oMathPara) and anything else: opaque, show its text.
-    out.push({ type: "opaque_inline", attrs: { xml: this.ser(el), text: runText(el), kind: "object" } });
+    // Math (m:oMath, m:oMathPara; its text is in m:t, not w:t) and anything else: opaque, show its text.
+    opaque({ text: el.namespaceURI === MATH_NS ? (el.textContent || "").trim() : runText(el), kind: "object" });
   }
 
   private containsFieldChar(el: Element): boolean {
@@ -261,79 +284,91 @@ class BodyParser {
   }
 
   private flushField(field: FieldState, out: Json[]) {
-    const xml = field.buf.map((e) => this.ser(e)).join("");
-    out.push({ type: "opaque_inline", attrs: { xml, text: field.result, kind: "field", field: field.instr.trim() } });
+    // A field that begins in one hyperlink or tracked insertion and ends in another carries them itself.
+    const around = field.buf.map(({ marks }) => marks.flatMap((m): string[] => (m.type === "link" ? [`<w:hyperlink ${m.attrs.raw}>`] : m.attrs.open)));
+    const same = around.every((o) => o.join() === around[0].join());
+    const xml = field.buf.map(({ el }, i) => (same ? this.ser(el) : enclose(around[i], this.ser(el)))).join("");
+    const marks = same ? field.buf[0].marks : [];
+    out.push({ type: "opaque_inline", attrs: { xml, text: field.result, kind: "field", field: field.instr.trim() }, marks });
     field.depth = 0; field.buf = []; field.instr = ""; field.result = ""; field.inResult = false;
   }
 
-  parseRun(r: Element, out: Json[], linkMarks: Json[], field: FieldState) {
-    const fld = child(r, NS.w, "fldChar");
-    if (fld) {
-      const type = wattr(fld, "fldCharType");
-      if (type === "begin") {
-        if (field.depth === 0) { field.buf = []; field.instr = ""; field.result = ""; field.inResult = false; }
-        field.depth++;
-        field.buf.push(r);
-        return;
-      }
-      if (field.depth > 0) {
-        field.buf.push(r);
-        if (type === "separate" && field.depth === 1) field.inResult = true;
-        if (type === "end") { field.depth--; if (field.depth === 0) this.flushField(field, out); }
-        return;
-      }
-      // stray fldChar: keep as marker
-      out.push({ type: "opaque_inline", attrs: { xml: this.ser(r), text: "", kind: "marker" } });
+  /** A run with field characters: usually one, but a whole field in a single run is legal too. */
+  private parseFieldRun(r: Element, out: Json[], marks: Json[], field: FieldState) {
+    if (field.depth === 0) { field.buf = []; field.instr = ""; field.result = ""; field.inResult = false; }
+    let inField = field.depth > 0;
+    for (const c of children(r)) {
+      if (c.namespaceURI === NS.w && c.localName === "fldChar") {
+        const type = wattr(c, "fldCharType");
+        if (type === "begin") { field.depth++; inField = true; }
+        else if (type === "separate" && field.depth === 1) field.inResult = true;
+        else if (type === "end" && field.depth > 0) field.depth--;
+      } else if (field.inResult || field.depth === 0) field.result += runText(c);
+      else if (c.localName === "instrText") field.instr += c.textContent || "";
+    }
+    if (!inField) { // stray separate/end of a field that began in an earlier paragraph: keep as marker
+      out.push({ type: "opaque_inline", attrs: { xml: this.ser(r), text: "", kind: "marker" }, marks });
       return;
     }
+    field.buf.push({ el: r, marks });
+    if (field.depth === 0) this.flushField(field, out);
+  }
+
+  /** Text of a w:t as Word reads it: outer spaces count only with xml:space="preserve", a line end in the XML is a space. */
+  private runTextOf(t: Element): string {
+    const s = (t.textContent || "").replace(/\r?\n/g, " ");
+    return t.getAttribute("xml:space") === "preserve" || t.ownerDocument.documentElement.getAttribute("xml:space") === "preserve" ? s : s.replace(/^[ \t]+|[ \t]+$/g, "");
+  }
+
+  parseRun(r: Element, out: Json[], outer: Json[], field: FieldState) {
+    if (child(r, NS.w, "fldChar")) { this.parseFieldRun(r, out, outer, field); return; }
     const rPrEl = child(r, NS.w, "rPr");
-    const marks = this.marksFor(rPrEl, linkMarks);
+    const marks = this.marksFor(rPrEl, outer);
+    const rPr: string = rPrEl ? marks[marks.length - 1].attrs.xml : "";
     const withMarks = (n: Json) => { if (marks.length) n.marks = marks; return n; };
+    // What is kept as XML goes back into a run of its own (with this run's properties), so its
+    // neighbours in the run stay editable and are written once.
+    const opaque = (c: Element, attrs: Json) => { out.push({ type: "opaque_inline", attrs: { xml: `<w:r>${rPr}${this.ser(c)}</w:r>`, text: "", ...attrs }, marks: outer }); };
+    const object = (n: Json | null) => {
+      if (!n) return;
+      if (n.type === "opaque_inline") { n.attrs.xml = `<w:r>${rPr}${n.attrs.xml}</w:r>`; n.marks = outer; }
+      else if (n.type === "textbox") { n.attrs.rPr = rPr || null; n.marks = outer.filter((m) => m.type === "wrap"); }
+      else withMarks(n);
+      out.push(n);
+    };
     for (const c of children(r)) {
       if (c === rPrEl) continue;
       if (c.namespaceURI === NS.w) {
         switch (c.localName) {
-          case "t": { const t = c.textContent || ""; if (t) out.push(withMarks({ type: "text", text: t })); break; }
-          case "tab": case "ptab": out.push(withMarks({ type: "tab" })); break;
-          case "br": out.push({ type: "hard_break", attrs: { kind: wattr(c, "type") || "textWrapping", clear: wattr(c, "clear") } }); break;
-          case "cr": out.push({ type: "hard_break", attrs: { kind: "textWrapping", clear: null } }); break;
+          case "t": { const t = this.runTextOf(c); if (t) out.push(withMarks({ type: "text", text: t })); break; }
+          case "tab": out.push(withMarks({ type: "tab" })); break;
+          case "ptab": out.push(withMarks({ type: "tab", attrs: { raw: this.ser(c) } })); break;
+          case "br": out.push(withMarks({ type: "hard_break", attrs: { kind: wattr(c, "type") || "textWrapping", clear: wattr(c, "clear") } })); break;
+          case "cr": out.push(withMarks({ type: "hard_break", attrs: { kind: "textWrapping", clear: null } })); break;
           case "noBreakHyphen": out.push(withMarks({ type: "text", text: NO_BREAK_HYPHEN })); break;
           case "softHyphen": out.push(withMarks({ type: "text", text: SOFT_HYPHEN })); break;
           case "sym": {
-            const font = wattr(c, "font");
+            // Shown as the closest Unicode character, which is only a guess: the file keeps the symbol.
             const code = parseInt(wattr(c, "char") || "0", 16);
-            const ch = code ? mapSymbolChar(font, String.fromCodePoint(code)) : "";
-            if (ch) out.push(withMarks({ type: "text", text: ch }));
+            const ch = code > 0 && code <= 0xffff ? mapSymbolChar(wattr(c, "font"), String.fromCodePoint(code)) : "";
+            out.push(withMarks({ type: "opaque_inline", attrs: { xml: this.ser(c), text: ch, kind: "sym" } }));
             break;
           }
-          case "drawing": { const n = this.parseDrawing(c, marks); if (n) out.push(n); break; }
-          case "pict": { const n = this.parsePict(c, marks); if (n) out.push(n); break; }
-          case "object": { const n = this.parseObject(c, r); if (n) out.push(n); break; }
-          case "footnoteReference": case "endnoteReference": {
-            const id = wattr(c, "id") || "";
-            out.push({ type: "opaque_inline", attrs: { xml: this.ser(r), text: id, kind: "field", field: c.localName === "footnoteReference" ? "FOOTNOTE" : "ENDNOTE" } });
-            return; // the whole run is the reference
-          }
+          case "drawing": object(this.parseDrawing(c, marks)); break;
+          case "pict": object(this.parsePict(c, marks)); break;
+          case "object": object(this.parseObject(c)); break;
+          case "footnoteReference": case "endnoteReference":
+            opaque(c, { text: wattr(c, "id") || "", kind: "field", field: c.localName === "footnoteReference" ? "FOOTNOTE" : "ENDNOTE" });
+            break;
           case "commentReference": case "annotationRef": case "footnoteRef": case "endnoteRef":
-            out.push({ type: "opaque_inline", attrs: { xml: this.ser(r), text: "", kind: "marker" } });
-            return;
-          case "lastRenderedPageBreak": case "instrText": case "delText": case "delInstrText": break;
-          case "ruby": out.push(withMarks({ type: "text", text: runText(c) })); break;
+          case "instrText": case "delText": case "delInstrText": opaque(c, { kind: "marker" }); break;
+          case "lastRenderedPageBreak": break;
           case "dayShort": case "dayLong": case "monthShort": case "monthLong": case "yearShort": case "yearLong":
-            out.push({ type: "opaque_inline", attrs: { xml: this.ser(r), text: "", kind: "field", field: c.localName.toUpperCase() } });
-            return;
-          default:
-            // Unknown run child: keep the entire run opaque.
-            out.push({ type: "opaque_inline", attrs: { xml: this.ser(r), text: runText(c), kind: "object" } });
-            return;
+            opaque(c, { kind: "field", field: c.localName.toUpperCase() }); break;
+          default: opaque(c, { text: runText(c), kind: "object" });
         }
-      } else if (c.namespaceURI === NS.mc && c.localName === "AlternateContent") {
-        const n = this.parseAlternate(c, marks);
-        if (n) out.push(n);
-      } else {
-        out.push({ type: "opaque_inline", attrs: { xml: this.ser(r), text: runText(c), kind: "object" } });
-        return;
-      }
+      } else if (c.namespaceURI === NS.mc && c.localName === "AlternateContent") object(this.parseAlternate(c, marks));
+      else opaque(c, { text: runText(c), kind: "object" });
     }
   }
 
@@ -391,7 +426,7 @@ class BodyParser {
       if (svgId && this.mediaFor(svgId)) rId = rId; // keep original rId for round-trip; url from svg
       // Cropping is ignored for now (srcRect).
       const src = m ? (m.deferred ? placeholderImage(w || 100, h || 60, "Loading…") : m.url) : placeholderImage(w || 100, h || 60, "Missing image");
-      return { type: "image", attrs: { src, w: w || 100, h: h || 60, rId, raw, kind, name, alt, wrap, media: null, origW: w, origH: h, ext: m ? m.ext : null } };
+      return { type: "image", attrs: { src, w: w || 100, h: h || 60, rId, raw, kind, name, alt, wrap, media: null, origW: w || 100, origH: h || 60, ext: m ? m.ext : null } };
     }
     if (uri.endsWith("/wordprocessingShape")) {
       const wsp = child(gd, NS.wps, "wsp");
@@ -506,9 +541,11 @@ class BodyParser {
       const rId = attr(imagedata, NS.r, "id") || attr(imagedata, NS.o, "relid");
       const m = this.mediaFor(rId);
       const src = m ? m.url : placeholderImage(w || 100, h || 60, "Missing image");
-      return { type: "image", attrs: { src, w: w || 100, h: h || 60, rId, raw, kind: get("position") === "absolute" ? "anchor" : "inline", name: attr(shape, null, "alt") || "", alt: "", wrap: null, media: null, origW: w, origH: h, ext: m ? m.ext : null } };
+      return { type: "image", attrs: { src, w: w || 100, h: h || 60, rId, raw, kind: get("position") === "absolute" ? "anchor" : "inline", name: attr(shape, null, "alt") || "", alt: "", wrap: null, media: null, origW: w || 100, origH: h || 60, ext: m ? m.ext : null } };
     }
-    const content = descendant(shape, NS.w, "txbxContent");
+    const boxes = descendants(p, NS.w, "txbxContent"), content = boxes[0];
+    // Several boxes cannot be edited as one: show them as a shape.
+    if (boxes.length > 1) return { type: "opaque_inline", attrs: { xml: raw, text: "Group: " + boxes.map((b) => runText(b)).join(" ").slice(0, 80), kind: "shape", w: w || 40, h: h || 20 } };
     if (content) {
       const blocks = this.parseBlocks(content, false, null, null);
       if (!blocks.length) blocks.push(this.emptyParagraph(false, null, null));
@@ -521,8 +558,8 @@ class BodyParser {
     return { type: "opaque_inline", attrs: { xml: raw, text: "", kind: "shape", w: w || 40, h: h || 20 } };
   }
 
-  parseObject(o: Element, run: Element): Json | null {
-    const raw = this.ser(run);
+  parseObject(o: Element): Json | null {
+    const raw = this.ser(o);
     const shape = descendant(o, NS.v, "shape");
     const imagedata = shape ? descendant(shape, NS.v, "imagedata") : null;
     const style = attr(shape, null, "style") || "";
@@ -536,92 +573,92 @@ class BodyParser {
 
   // ---- tables -------------------------------------------------------------
 
-  parseTable(tbl: Element, sdt: Json | null): Json {
+  /**
+   * The rows of a table or the cells of a row, also those inside content controls and custom XML
+   * (any depth: a repeating section is two controls around each row), with the bookmark and
+   * comment range markers that stand between them.
+   */
+  private collect(owner: Element, name: "tr" | "tc"): Slot[] {
+    const out: Slot[] = [];
+    let pre = "";
+    const walk = (container: Element, sdt: SdtInfo | null) => {
+      for (const c of children(container)) {
+        if (c.namespaceURI === NS.w) {
+          if (c.localName === name) { out.push({ el: c, sdt, pre: pre || null, post: null }); pre = ""; continue; }
+          if (c.localName === "sdt") { const content = child(c, NS.w, "sdtContent"); if (content) walk(content, this.sdtInfo(c, sdt)); continue; }
+          if (c.localName === "customXml") { walk(c, sdt); continue; }
+          if (/^(tblPr|tblGrid|tblPrEx|trPr|customXmlPr|proofErr)$/.test(c.localName)) continue;
+        }
+        pre += this.ser(c);
+      }
+    };
+    walk(owner, null);
+    if (pre && out.length) out[out.length - 1].post = pre;
+    return out;
+  }
+
+  parseTable(tbl: Element, sdt: SdtInfo | null): Json {
     const tblPrEl = child(tbl, NS.w, "tblPr");
     const props = parseTblPr(tblPrEl);
-    const gridEl = child(tbl, NS.w, "tblGrid");
-    let grid: number[] | null = gridEl ? children(gridEl, NS.w, "gridCol").map((g) => wint(g, "w") ?? 0) : null;
-    if (grid && !grid.length) grid = null;
     const tblStyle = props.tblStyle || null;
-    const rowEls = children(tbl, NS.w, "tr");
-    // Also rows wrapped in sdt/customXml.
-    const allRows: Element[] = [];
-    for (const c of children(tbl)) {
-      if (c.namespaceURI !== NS.w) continue;
-      if (c.localName === "tr") allRows.push(c);
-      else if (c.localName === "sdt" || c.localName === "customXml") {
-        const content = c.localName === "sdt" ? child(c, NS.w, "sdtContent") : c;
-        if (content) for (const r of children(content, NS.w, "tr")) allRows.push(r);
+    const trs = this.collect(tbl, "tr").map((slot) => {
+      const trPrEl = child(slot.el, NS.w, "trPr");
+      const before = Math.min(MAX_SPAN, Math.max(0, wint(child(trPrEl, NS.w, "gridBefore"), "val") || 0));
+      const tcs = this.collect(slot.el, "tc").map((c) => {
+        const pr = child(c.el, NS.w, "tcPr"), cprops: CellProps = parseTcPr(pr);
+        return { ...c, pr, cprops, span: Math.min(MAX_SPAN, Math.max(1, cprops.gridSpan || 1)) };
+      });
+      return { ...slot, trPrEl, before, tcs, width: tcs.reduce((n, c) => n + c.span, before) };
+    });
+    // Column widths. Columns w:tblGrid leaves out (some producers write none) come from the cells.
+    const grid = children(child(tbl, NS.w, "tblGrid"), NS.w, "gridCol").map((g) => wint(g, "w") ?? 0);
+    const given = grid.length, gridCount = trs.reduce((n, r) => Math.max(n, r.width), Math.max(1, given));
+    if (given < gridCount) {
+      for (const r of trs) {
+        let col = r.before;
+        for (const c of r.tcs) { if (c.span === 1 && col >= given && !grid[col] && c.cprops.width?.type === "dxa" && c.cprops.width.w > 0) grid[col] = c.cprops.width.w; col += c.span; }
       }
+      for (let i = given; i < gridCount; i++) grid[i] ??= Math.round(9000 / gridCount);
     }
-    void rowEls;
-    const gridCount = grid ? grid.length : Math.max(1, ...allRows.map((r) => this.rowGridWidth(r)));
-    if (!grid) grid = new Array(gridCount).fill(Math.round(9000 / gridCount));
     // Build rows with vMerge resolution.
     const rows: Json[] = [];
     // open[col] = the cell json that started a vertical merge covering this column
     const open: (Json | null)[] = new Array(gridCount).fill(null);
-    for (const tr of allRows) {
-      const trPrEl = child(tr, NS.w, "trPr");
-      const rprops = parseTrPr(trPrEl);
+    for (const r of trs) {
       const cells: Json[] = [];
-      let col = 0;
-      const gridBefore = wint(child(trPrEl, NS.w, "gridBefore"), "val") || 0;
-      if (gridBefore > 0) { cells.push(this.padCell(gridBefore, grid, col)); col += gridBefore; }
-      const cellEls: Element[] = [];
-      for (const c of children(tr)) {
-        if (c.namespaceURI !== NS.w) continue;
-        if (c.localName === "tc") cellEls.push(c);
-        else if (c.localName === "sdt" || c.localName === "customXml") {
-          const content = c.localName === "sdt" ? child(c, NS.w, "sdtContent") : c;
-          if (content) for (const tc of children(content, NS.w, "tc")) cellEls.push(tc);
+      let col = r.before, pre = "";
+      if (col > 0) { cells.push(this.padCell(col, grid, 0)); open.fill(null, 0, col); }
+      for (const c of r.tcs) {
+        const { span, cprops } = c;
+        pre += c.pre || "";
+        const above = open[col];
+        if (cprops.vMerge === "continue" && above && above.attrs.colspan === span && (col === 0 || open[col - 1] !== above)) {
+          above.attrs.rowspan += 1;
+          (above.attrs.vmergeTcPr as string[]).push(this.ser(c.el));
+          pre += c.post || ""; // goes to the next cell that shows
+        } else {
+          const colwidth = grid.slice(col, col + span).map((w) => Math.round(emuToPx(w * 635)));
+          const cell: Json = {
+            type: "table_cell",
+            attrs: { colspan: span, rowspan: 1, colwidth, tcPr: c.pr ? this.ser(c.pr) : null, props: cprops, vmergeTcPr: [], sdt: c.sdt, pre: pre || null, post: c.post },
+            content: this.parseBlocks(c.el, true, tblStyle, null),
+          };
+          if (!cell.content.length) cell.content.push(this.emptyParagraph(true, tblStyle, null));
+          cells.push(cell);
+          pre = "";
+          for (let i = 0; i < span; i++) open[col + i] = cprops.vMerge === "restart" ? cell : null;
         }
-      }
-      for (const tc of cellEls) {
-        const tcPrEl = child(tc, NS.w, "tcPr");
-        const cprops: CellProps = parseTcPr(tcPrEl);
-        const span = Math.max(1, cprops.gridSpan || 1);
-        if (cprops.vMerge === "continue" && open[col] && open[col].attrs.colspan === span) {
-          const target = open[col];
-          target.attrs.rowspan += 1;
-          (target.attrs.vmergeTcPr as string[]).push(tcPrEl ? this.ser(tcPrEl) : "");
-          col += span;
-          continue;
-        }
-        const colwidth = grid.slice(col, col + span).map((w) => Math.round(emuToPx(w * 635)));
-        const cell: Json = {
-          type: "table_cell",
-          attrs: { colspan: span, rowspan: 1, colwidth, tcPr: tcPrEl ? this.ser(tcPrEl) : null, props: cprops, vmergeTcPr: [] },
-          content: this.parseBlocks(tc, true, tblStyle, null),
-        };
-        if (!cell.content.length) cell.content.push(this.emptyParagraph(true, tblStyle, null));
-        cells.push(cell);
-        for (let i = 0; i < span; i++) open[col + i] = cprops.vMerge === "restart" ? cell : null;
         col += span;
       }
-      if (col < gridCount) {
-        // Word allows short rows; pad so the table map is rectangular.
-        let padSpan = gridCount - col;
-        // Columns covered by an open rowspan from above must not be padded.
-        let coveredTail = 0;
-        for (let i = gridCount - 1; i >= col; i--) { if (open[i] && !cells.includes(open[i])) coveredTail++; else break; }
-        padSpan -= coveredTail;
-        if (padSpan > 0) cells.push(this.padCell(padSpan, grid, col));
-      }
-      if (!cells.length) cells.push(this.padCell(gridCount, grid, 0));
-      rows.push({ type: "table_row", attrs: { trPr: trPrEl ? this.ser(trPrEl) : null, props: rprops, src: this.remember(tr) }, content: cells });
+      const lastCell = cells[cells.length - 1];
+      if (pre && lastCell) lastCell.attrs.post = (lastCell.attrs.post || "") + pre;
+      // Word allows short rows; pad so the table map is rectangular.
+      if (col < gridCount) { cells.push(this.padCell(gridCount - col, grid, col)); open.fill(null, col); }
+      const exEl = child(r.el, NS.w, "tblPrEx");
+      rows.push({ type: "table_row", attrs: { trPr: r.trPrEl ? this.ser(r.trPrEl) : null, tblPrEx: exEl ? this.ser(exEl) : null, props: parseTrPr(r.trPrEl), sdt: r.sdt, pre: r.pre, post: (lastCell ? "" : pre) + (r.post || "") || null, src: this.remember(r.el) }, content: cells });
     }
     if (!rows.length) rows.push({ type: "table_row", attrs: { trPr: null, props: {} }, content: [this.padCell(gridCount, grid, 0)] });
     return { type: "table", attrs: { tblPr: tblPrEl ? this.ser(tblPrEl) : null, props, grid, sdt, src: this.remember(tbl) }, content: rows };
-  }
-
-  private rowGridWidth(tr: Element): number {
-    let n = 0;
-    for (const tc of tr.getElementsByTagNameNS(NS.w, "tc")) {
-      if (tc.parentNode !== tr && !(tc.parentNode && (tc.parentNode as Element).parentNode === tr)) continue;
-      n += wint(child(child(tc, NS.w, "tcPr"), NS.w, "gridSpan"), "val") || 1;
-    }
-    return n;
   }
 
   private padCell(span: number, grid: number[], col: number): Json {
@@ -648,9 +685,9 @@ export function parseSectPr(sp: Element | null, ser: (e: Element) => string): Se
     s.header = wint(mar, "header") ?? s.header; s.footer = wint(mar, "footer") ?? s.footer;
     s.gutter = wint(mar, "gutter") ?? 0;
   }
-  // Negative/absurd margins from odd producers: clamp.
-  s.marT = Math.max(0, s.marT); s.marB = Math.max(0, s.marB);
-  s.titlePg = !!child(sp, NS.w, "titlePg");
+  // A negative margin is as far from the edge, but lets a tall header overlap the text.
+  s.marT = Math.abs(s.marT); s.marB = Math.abs(s.marB);
+  s.titlePg = !!onOff(child(sp, NS.w, "titlePg"));
   for (const h of children(sp, NS.w, "headerReference")) {
     const t = wattr(h, "type") || "default"; const id = attr(h, NS.r, "id");
     if (id) (s.headers as any)[t] = id;
@@ -681,26 +718,53 @@ function loadMedia(pkg: Package, sourcePart: string, rels: Map<string, Relations
   }
 }
 
+const STRICT_NS = "http://purl.oclc.org/ooxml/";
+
+/** "Strict Open XML" files use their own namespace names; the same file with the usual ones is what Word saves by default. */
+function strictToTransitional(pkg: Package) {
+  for (const name of Array.from(pkg.parts.keys())) {
+    if (!/\.(xml|rels)$/i.test(name)) continue;
+    const xml = pkg.text(name)!;
+    if (!xml.includes(STRICT_NS)) continue;
+    pkg.setText(name, xml.replace(/="http:\/\/purl\.oclc\.org\/ooxml\/(\w+)\/([\w/]+)"/g, (_m, area: string, rest: string) =>
+      `="http://schemas.openxmlformats.org/${area}/2006/${rest.replace(/(extended|custom)Properties$/, "$1-properties")}"`).replace(/\s[\w:]*conformance="strict"/, ""));
+  }
+}
+
+const LENGTH = /="-?[\d.]+(?:pt|in|cm|mm|pc|pi|%)"/;
+const PT: Record<string, number> = { pt: 1, in: 72, cm: 72 / 2.54, mm: 72 / 25.4, pc: 12, pi: 12 };
+
+/** Lengths may be written with a unit ("2.5cm"); turn them into the plain numbers everything here works with. */
+function plainLengths(xml: string): string {
+  if (!LENGTH.test(xml)) return xml;
+  return xml.replace(/<w:(pgSz|pgMar|cols?|ind|spacing|tab|tblW|tcW|gridCol|tblInd|trHeight|tblCellSpacing|wBefore|wAfter|top|left|bottom|right|start|end|defaultTabStop|sz|szCs|kern|position|tblpPr|framePr|docGrid)\b[^>]*>/g, (tag, name) =>
+    tag.replace(/="(-?[\d.]+)(pt|in|cm|mm|pc|pi|%)"/g, (_m, n, unit) => {
+      const halfPoints = /^(sz|szCs|kern|position)$/.test(name);
+      return `="${Math.round(parseFloat(n) * (unit === "%" ? 50 : PT[unit] * (halfPoints ? 2 : 20)))}"`;
+    }));
+}
+
 export function loadDocx(bytes: Uint8Array): LoadedDoc {
   const pkg = Package.fromBytes(bytes, shouldDeferMedia);
   const warnings: string[] = [];
   // Locate the main document part via package rels.
+  if (pkg.text("_rels/.rels")?.includes(STRICT_NS)) strictToTransitional(pkg);
   const pkgRels = parseRels(pkg.text("_rels/.rels"));
   let docPart = "word/document.xml";
   for (const r of pkgRels.values()) if (r.type === REL_TYPES.officeDocument) { docPart = resolveTarget("", r.target); break; }
   if (!pkg.has(docPart)) throw new Error("Not a Word document (missing " + docPart + ")");
-  const docDir = docPart.split("/").slice(0, -1).join("/");
-  const relsPart = docDir + "/_rels/" + docPart.split("/").pop() + ".rels";
+  const relsPart = resolveTarget(docPart, "_rels/" + docPart.split("/").pop() + ".rels");
   const rels = parseRels(pkg.text(relsPart));
   const partFor = (type: string, fallback: string) => {
     for (const r of rels.values()) if (r.type === type) return resolveTarget(docPart, r.target);
     return fallback;
   };
+  const part = (type: string, fallback: string) => { const xml = pkg.text(partFor(type, resolveTarget(docPart, fallback))); return xml && plainLengths(xml); };
   const ctx = DocContext.parse(
-    pkg.text(partFor(REL_TYPES.styles, docDir + "/styles.xml")),
-    pkg.text(partFor(REL_TYPES.theme, docDir + "/theme/theme1.xml")),
-    pkg.text(partFor(REL_TYPES.numbering, docDir + "/numbering.xml")),
-    pkg.text(partFor(REL_TYPES.settings, docDir + "/settings.xml")),
+    part(REL_TYPES.styles, "styles.xml"),
+    part(REL_TYPES.theme, "theme/theme1.xml"),
+    part(REL_TYPES.numbering, "numbering.xml"),
+    part(REL_TYPES.settings, "settings.xml"),
   );
   setContext(ctx);
   clearCssCaches();
@@ -708,7 +772,7 @@ export function loadDocx(bytes: Uint8Array): LoadedDoc {
   const media = new Map<string, MediaEntry>();
   loadMedia(pkg, docPart, rels, media, warnings);
 
-  const docXml = pkg.text(docPart)!;
+  const docXml = plainLengths(pkg.text(docPart)!);
   const xml = parseXml(docXml);
   const root = xml.documentElement;
   const rootDecls = rootNamespaceDecls(root);
@@ -733,7 +797,7 @@ export function loadDocx(bytes: Uint8Array): LoadedDoc {
     const rel = rels.get(rId);
     if (!rel) return;
     const part = resolveTarget(docPart, rel.target);
-    const text = pkg.text(part);
+    const text = plainLengths(pkg.text(part) || "");
     if (!text) return;
     try {
       const hfRels = parseRels(pkg.text(part.split("/").slice(0, -1).join("/") + "/_rels/" + part.split("/").pop() + ".rels"));

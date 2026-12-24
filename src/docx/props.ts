@@ -107,12 +107,13 @@ export function parseBorder(el: Element | null): Border | null {
 /** Parse w:rFonts + theme references. `theme` gives the resolved major/minor latin fonts. */
 export function parseFont(rFonts: Element | null, theme: { major: string; minor: string }): string | null | undefined {
   if (!rFonts) return undefined;
-  const at = wattr(rFonts, "asciiTheme") || wattr(rFonts, "hAnsiTheme");
+  const at = wattr(rFonts, "asciiTheme") || (wattr(rFonts, "ascii") ? null : wattr(rFonts, "hAnsiTheme"));
   if (at) {
     if (at.startsWith("major")) return theme.major;
     if (at.startsWith("minor")) return theme.minor;
   }
-  const f = wattr(rFonts, "ascii") || wattr(rFonts, "hAnsi") || wattr(rFonts, "cs") || wattr(rFonts, "eastAsia");
+  // w:cs and w:eastAsia are for other scripts: a run that sets only those keeps its Latin font.
+  const f = wattr(rFonts, "ascii") || wattr(rFonts, "hAnsi");
   return f || undefined;
 }
 

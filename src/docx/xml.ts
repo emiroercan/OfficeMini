@@ -124,7 +124,8 @@ export function rootNamespaceDecls(root: Element): Map<string, string> {
 }
 
 export function escapeXml(s: string): string {
-  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  // a line break written as it is would come back as a space
+  return escapeXmlText(s).replace(/"/g, "&quot;").replace(/[\t\n\r]/g, (c) => `&#${c.charCodeAt(0)};`);
 }
 
 /** Escape text for an XML text node, dropping characters illegal in XML 1.0. */

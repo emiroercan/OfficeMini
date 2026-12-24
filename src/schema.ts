@@ -33,7 +33,8 @@ export function effectiveRunProps(props: RunProps): RunProps {
 
 function runStyle(mark: Mark): string {
   const props = mark.attrs.props as RunProps;
-  const key = mark.attrs.xml ?? ("j:" + JSON.stringify(props));
+  // The xml alone is not enough: formatting applied in the editor changes only the props.
+  const key = (mark.attrs.xml ?? "") + "\0" + JSON.stringify(props);
   let css = runCssCache.get(key);
   if (css === undefined) {
     css = runCss(effectiveRunProps(props));
@@ -63,7 +64,7 @@ const paragraph: NodeSpec = {
     props: { default: {} },        // parsed direct ParaProps
     tblStyle: { default: null },   // table style id when inside a table
     inTable: { default: false },
-    sdt: { default: null },        // {id, pr} block content-control wrapper
+    sdt: { default: null },        // content control around this block (SdtInfo in docx/parse)
     sectPr: { default: null },     // raw w:sectPr for a section break in this paragraph
     src: { default: null },        // index into LoadedDoc.origEls: the original w:p this came from
   },
@@ -167,11 +168,15 @@ const table: NodeSpec = {
 };
 
 const table_row: NodeSpec = {
-  content: "table_cell+",
+  content: "table_cell*",   // a row can be empty: all of it merged into the rows above
   tableRole: "row",
   attrs: {
     trPr: { default: null },
+    tblPrEx: { default: null }, // raw w:tblPrEx (table properties this row overrides)
     props: { default: {} }, // RowProps
+    sdt: { default: null }, // content control around the row
+    pre: { default: null }, // bookmark/comment range markers standing right before the w:tr
+    post: { default: null }, // ... and after it, on the last row
     src: { default: null }, // index into LoadedDoc.origEls (original w:tr)
   },
   parseDOM: [{ tag: "tr", getAttrs: () => ({ props: {} }) }],
@@ -196,7 +201,10 @@ const table_cell: NodeSpec = {
     colwidth: { default: null },
     tcPr: { default: null },
     props: { default: {} },     // CellProps
-    vmergeTcPr: { default: null }, // raw tcPr of the continuation cells swallowed by rowspan
+    vmergeTcPr: { default: null }, // raw w:tc of the continuation cells swallowed by rowspan
+    sdt: { default: null },     // content control around the cell
+    pre: { default: null },     // range markers between the cells, as on table_row
+    post: { default: null },
   },
   parseDOM: [
     { tag: "td", getAttrs: (dom) => cellAttrsFromDom(dom as HTMLElement) },
@@ -333,6 +341,7 @@ const textbox: NodeSpec = {
     kind: { default: "anchor" },
     style: { default: null }, // {fill, line, lineW, padL, padR, padT, padB}
     wrap: { default: null },
+    rPr: { default: null },   // raw w:rPr of the run holding the box (kept off the marks: it must not style the text inside)
     contentPath: { default: "txbx" },
   },
   parseDOM: [{ tag: "span.om-textbox", getAttrs: () => ({}) }],
@@ -364,7 +373,7 @@ const opaque_inline: NodeSpec = {
   attrs: {
     xml: { default: "" },
     text: { default: "" },
-    kind: { default: "marker" }, // marker | field | sdt | object | shape
+    kind: { default: "marker" }, // marker | field | sdt | object | shape | sym (xml is the w:sym alone; its run comes from the marks)
     w: { default: null },
     h: { default: null },
     field: { default: null },   // instruction for simple fields (PAGE, NUMPAGES...)
@@ -372,6 +381,7 @@ const opaque_inline: NodeSpec = {
   toDOM(node) {
     const a = node.attrs;
     if (a.kind === "marker") return ["span", { class: "om-marker" }];
+    if (a.kind === "sym") return ["span", { class: "om-sym" }, a.text || ""];
     if (a.kind === "shape") {
       return ["span", { class: "om-shape", style: `width:${fmt(a.w || 40)}px;height:${fmt(a.h || 20)}px;`, title: a.text || "Drawing (preserved, not editable)" }];
     }
@@ -386,7 +396,7 @@ const opaque_block: NodeSpec = {
   group: "block",
   atom: true,
   selectable: true,
-  attrs: { xml: { default: "" }, label: { default: "Unsupported content (preserved)" } },
+  attrs: { xml: { default: "" }, label: { default: "Unsupported content (preserved)" }, sdt: { default: null } },
   toDOM(node) { return ["div", { class: "om-opaque-block", contenteditable: "false" }, node.attrs.label]; },
 };
 
@@ -409,6 +419,7 @@ const tab: NodeSpec = {
   group: "inline",
   marks: "_",
   selectable: false,
+  attrs: { raw: { default: null } }, // original w:ptab (alignment tab)
   parseDOM: [{ tag: "span.om-tab" }],
   toDOM() { return ["span", { class: "om-tab" }, "\t"]; },
 };
@@ -477,6 +488,17 @@ const link: MarkSpec = {
   },
 };
 
+/**
+ * Wrappers around runs that are not shown but belong to the file: tracked insertions and moves,
+ * smart tags, custom XML, text direction. `open` holds their start tags, outermost first; the
+ * writer closes them.
+ */
+const wrap: MarkSpec = {
+  attrs: { open: { default: [] } },
+  inclusive: false,
+  toDOM() { return ["span", { class: "om-wrap" }, 0]; },
+};
+
 export const schema = new Schema({
   nodes: {
     doc: { content: "block+", attrs: { sect: { default: DEFAULT_SECT } } },
@@ -493,7 +515,7 @@ export const schema = new Schema({
     math,
     text,
   },
-  marks: { link, rpr },
+  marks: { link, wrap, rpr },
 });
 
 export type OMSchema = typeof schema;

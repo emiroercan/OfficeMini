@@ -72,21 +72,23 @@ export interface Relationship { id: string; type: string; target: string; mode: 
 export function parseRels(xml: string | undefined): Map<string, Relationship> {
   const out = new Map<string, Relationship>();
   if (!xml) return out;
-  const re = /<Relationship\b([^>]*)\/?>/g;
+  const re = /<(?:[\w.-]+:)?Relationship\b([^>]*)\/?>/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(xml))) {
-    const a = m[1];
-    const id = /\bId="([^"]*)"/.exec(a)?.[1];
-    const type = /\bType="([^"]*)"/.exec(a)?.[1] || "";
-    const target = /\bTarget="([^"]*)"/.exec(a)?.[1] || "";
-    const mode = /\bTargetMode="([^"]*)"/.exec(a)?.[1] || null;
-    if (id) out.set(id, { id, type, target: decodeXmlAttr(target), mode });
+    const at = (name: string) => { const v = new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`).exec(m![1]); return v ? decodeXmlAttr(v[1] ?? v[2]) : null; };
+    const id = at("Id"), type = at("Type") || "", target = at("Target") || "", mode = at("TargetMode");
+    if (id) out.set(id, { id, type, target, mode });
   }
   return out;
 }
 
 export function decodeXmlAttr(s: string): string {
-  return s.replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&apos;/g, "'");
+  const named: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
+  return s.replace(/&(?:(amp|lt|gt|quot|apos)|#(\d+)|#x([\da-f]+));/gi, (all, name?: string, dec?: string, hex?: string) => {
+    if (name) return named[name.toLowerCase()];
+    const code = dec ? parseInt(dec, 10) : parseInt(hex!, 16);
+    return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : all;
+  });
 }
 
 /** Resolve a relationship target relative to a source part path ("word/document.xml"). */

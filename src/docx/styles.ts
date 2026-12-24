@@ -1,5 +1,5 @@
 // styles.xml / theme / numbering / settings parsing and effective-property resolution.
-import { NS, child, children, wattr, wint, parseXml } from "./xml";
+import { NS, child, children, wattr, wint, onOff, parseXml } from "./xml";
 import {
   ParaProps, RunProps, TableProps, CellProps, parsePPr, parseRPr, parseTblPr, parseTcPr, merge,
 } from "./props";
@@ -71,6 +71,9 @@ export class DocContext {
     const c = new DocContext();
     if (themeXml) c.parseTheme(themeXml);
     if (stylesXml) c.parseStyles(stylesXml);
+    // What Word falls back to where the file (or a missing styles part) says nothing.
+    c.docRPr.size ??= 20;
+    c.docRPr.font ??= "Times New Roman";
     if (numberingXml) c.parseNumbering(numberingXml);
     if (settingsXml) c.parseSettings(settingsXml);
     return c;
@@ -137,8 +140,6 @@ export class DocContext {
       this.docRPr = parseRPr(rd, this.theme);
       this.docPPr = parsePPr(pd, this.theme);
     }
-    if (this.docRPr.size === undefined) this.docRPr.size = 20;
-    if (this.docRPr.font === undefined) this.docRPr.font = this.theme.minor;
     for (const s of children(root, NS.w, "style")) {
       const id = wattr(s, "styleId");
       if (!id) continue;
@@ -213,7 +214,7 @@ export class DocContext {
       pPr: parsePPr(child(lvl, NS.w, "pPr"), this.theme),
       rPr: parseRPr(child(lvl, NS.w, "rPr"), this.theme),
       suff: wattr(child(lvl, NS.w, "suff"), "val") || "tab",
-      isLgl: !!child(lvl, NS.w, "isLgl"),
+      isLgl: !!onOff(child(lvl, NS.w, "isLgl")),
       lvlRestart: wint(child(lvl, NS.w, "lvlRestart"), "val"),
     };
   }
@@ -224,7 +225,7 @@ export class DocContext {
       const root = doc.documentElement;
       const dts = wint(child(root, NS.w, "defaultTabStop"), "val");
       if (dts !== null && dts > 0) this.defaultTabStop = dts;
-      this.evenOddHeaders = !!child(root, NS.w, "evenAndOddHeaders");
+      this.evenOddHeaders = !!onOff(child(root, NS.w, "evenAndOddHeaders"));
     } catch { /* ignore */ }
   }
 
@@ -397,6 +398,15 @@ export class DocContext {
         else if (lvl.pPr.indFirstLine !== undefined) { ind.indFirstLine = lvl.pPr.indFirstLine; ind.indHanging = null; }
         if (lvl.pPr.tabs) ind.tabs = lvl.pPr.tabs;
         pPr = merge(pPr, ind);
+        // Numbering that comes from a style gives way to indents set in that style (or one based on it).
+        if (direct.numId === undefined || direct.numId === null) {
+          const chain = this.chain(direct.pStyle && this.styles.has(direct.pStyle) ? direct.pStyle : this.defaultPara);
+          const at = chain.map((s) => !!s.pPr.numId).lastIndexOf(true);
+          for (const s of at < 0 ? [] : chain.slice(at)) {
+            const { indLeft, indHanging, indFirstLine, tabs } = s.pPr;
+            pPr = merge(pPr, { indLeft, indHanging, indFirstLine, tabs });
+          }
+        }
       }
     }
     pPr = merge(pPr, direct);
