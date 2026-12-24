@@ -197,7 +197,7 @@ export async function listFiles(dir: string): Promise<FileInfo[]> {
 
 export async function deleteFile(path: string): Promise<void> {
   if (!isOpfs(path)) return;
-  try { (await opfsDir(false)).removeEntry(opfsName(path)); } catch { /* already gone */ }
+  try { await (await opfsDir(false)).removeEntry(opfsName(path)); } catch { /* already gone */ }
 }
 
 export async function fileMtime(path: string): Promise<number | null> {

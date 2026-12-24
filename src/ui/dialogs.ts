@@ -9,10 +9,11 @@ export type { DialogButton } from "./dialog-core";
 import { showDialog, closeDialog } from "./dialog-core";
 import { ensureKatex, renderTex } from "../editor/math";
 
-export function linkDialog(href: string, text: string, hasSelection: boolean): Promise<{ href: string; text: string } | null> {
+/** `fixedText`: the link goes on what is selected, whose text stays. */
+export function linkDialog(href: string, text: string, fixedText: boolean): Promise<{ href: string; text: string } | null> {
   return new Promise((resolve) => {
     const hrefIn = el("input", { type: "text", value: href, placeholder: "https://…", style: { width: "100%" } });
-    const textIn = el("input", { type: "text", value: text, style: { width: "100%" }, disabled: hasSelection ? "disabled" : null });
+    const textIn = el("input", { type: "text", value: text, style: { width: "100%" }, disabled: fixedText ? "disabled" : null });
     let done = false;
     showDialog("Insert link", el("div", null, el("label", null, "Address"), hrefIn, el("label", null, "Text to display"), textIn), [
       { label: "Cancel" },
@@ -45,7 +46,10 @@ export function pageSetupDialog(sect: SectProps): Promise<SectProps | null> {
     const mT = num(sect.marT), mB = num(sect.marB), mL = num(sect.marL), mR = num(sect.marR);
     const cw = el("input", { type: "number", step: "0.1", value: (sect.pgW / 567).toFixed(2), style: { width: "90px" } });
     const ch = el("input", { type: "number", step: "0.1", value: (sect.pgH / 567).toFixed(2), style: { width: "90px" } });
-    if (!Array.from(paper.options).some((o) => o.selected)) paper.value = "custom";
+    if (![...PAPERS].some(([, w, h]) => Math.abs(w - portraitW) < 20 && Math.abs(h - portraitH) < 20)) paper.value = "custom";
+    // Fields that are not touched keep their exact value, not what is left of it after rounding to centimetres.
+    const shown = [paper, orient, cw, ch, mT, mB, mL, mR].map((f) => f.value);
+    const same = (...f: (HTMLInputElement | HTMLSelectElement)[]) => f.every((x) => x.value === shown[[paper, orient, cw, ch, mT, mB, mL, mR].indexOf(x as any)]);
     const custom = el("div", { class: "grid2", style: { display: paper.value === "custom" ? "grid" : "none" } }, el("div", null, el("label", null, "Width (cm)"), cw), el("div", null, el("label", null, "Height (cm)"), ch));
     paper.addEventListener("change", () => { custom.style.display = paper.value === "custom" ? "grid" : "none"; });
     const body = el("div", null,
@@ -65,7 +69,9 @@ export function pageSetupDialog(sect: SectProps): Promise<SectProps | null> {
         if (orient.value === "landscape" && w < h) [w, h] = [h, w];
         if (orient.value === "portrait" && w > h) [w, h] = [h, w];
         done = true;
-        resolve({ ...sect, pgW: w, pgH: h, orient: orient.value === "landscape" ? "landscape" : null, marT: cm(mT), marB: cm(mB), marL: cm(mL), marR: cm(mR) });
+        const page = same(paper, orient, cw, ch) ? {} : { pgW: w, pgH: h, orient: orient.value === "landscape" ? "landscape" : null };
+        const mar = (f: HTMLInputElement, was: number) => (same(f) ? was : cm(f));
+        resolve({ ...sect, ...page, marT: mar(mT, sect.marT), marB: mar(mB, sect.marB), marL: mar(mL, sect.marL), marR: mar(mR, sect.marR) });
       } },
     ], { onClose: () => { if (!done) resolve(null); } });
   });
@@ -75,9 +81,9 @@ export function paragraphDialog(cur: { before: number; after: number; line: numb
   return new Promise((resolve) => {
     const n = (v: number, step = "1") => el("input", { type: "number", step, value: String(v), style: { width: "90px" } });
     const before = n(cur.before), after = n(cur.after);
-    const lineSel = el("select", null, ...[["1", "Single"], ["1.15", "1.15"], ["1.5", "1.5 lines"], ["2", "Double"], ["exact", "Exactly"], ["atLeast", "At least"]].map(([v, l]) => el("option", { value: v }, l)));
+    const lineSel = el("select", null, ...[["1", "Single"], ["1.15", "1.15"], ["1.5", "1.5 lines"], ["2", "Double"], ["exact", "Exactly"], ["atLeast", "At least"], ["multiple", "Multiple"]].map(([v, l]) => el("option", { value: v }, l)));
     const lineVal = n(cur.rule === "auto" ? Math.round((cur.line / 240) * 100) / 100 : cur.line / 20, "0.5");
-    if (cur.rule === "auto") { const m = (cur.line / 240).toFixed(2); lineSel.value = ["1.00", "1.15", "1.50", "2.00"].includes(m) ? String(parseFloat(m)) : "1"; }
+    if (cur.rule === "auto") { const m = (cur.line / 240).toFixed(2); lineSel.value = ["1.00", "1.15", "1.50", "2.00"].includes(m) ? String(parseFloat(m)) : "multiple"; }
     else lineSel.value = cur.rule;
     const left = n(cur.left), right = n(cur.right);
     const special = el("select", null, el("option", { value: "none" }, "(none)"), el("option", { value: "firstLine" }, "First line"), el("option", { value: "hanging" }, "Hanging"));
@@ -90,19 +96,27 @@ export function paragraphDialog(cur: { before: number; after: number; line: numb
       el("div", { class: "grid2" }, el("div", null, el("label", null, "Before"), before), el("div", null, el("label", null, "After"), after), el("div", null, el("label", null, "Line spacing"), lineSel), el("div", null, el("label", null, "At"), lineVal)),
     );
     let done = false;
+    // Only what is changed here is applied: the values shown are rounded, and with several
+    // paragraphs selected they are those of the first one.
+    const fields = [before, after, left, right, special, specialBy, lineSel, lineVal], shown = fields.map((f) => f.value);
+    const changed = (...f: (HTMLInputElement | HTMLSelectElement)[]) => f.some((x) => x.value !== shown[fields.indexOf(x as any)]);
     showDialog("Paragraph", body, [
       { label: "Cancel" },
       { label: "OK", primary: true, action: () => {
-        const patch: Record<string, any> = {
-          spBefore: ptToTwips(parseFloat(before.value) || 0), spAfter: ptToTwips(parseFloat(after.value) || 0), spBeforeAuto: false, spAfterAuto: false,
-          indLeft: ptToTwips(parseFloat(left.value) || 0), indRight: ptToTwips(parseFloat(right.value) || 0),
-        };
+        const patch: Record<string, any> = {};
+        if (changed(before)) { patch.spBefore = ptToTwips(parseFloat(before.value) || 0); patch.spBeforeAuto = false; }
+        if (changed(after)) { patch.spAfter = ptToTwips(parseFloat(after.value) || 0); patch.spAfterAuto = false; }
+        if (changed(left)) patch.indLeft = ptToTwips(parseFloat(left.value) || 0);
+        if (changed(right)) patch.indRight = ptToTwips(parseFloat(right.value) || 0);
         const by = ptToTwips(parseFloat(specialBy.value) || 0);
-        if (special.value === "hanging") { patch.indHanging = by; patch.indFirstLine = null; }
+        if (!changed(special, specialBy)) { /* as it is */ }
+        else if (special.value === "hanging") { patch.indHanging = by; patch.indFirstLine = null; }
         else if (special.value === "firstLine") { patch.indFirstLine = by; patch.indHanging = null; }
         else { patch.indHanging = null; patch.indFirstLine = null; }
         const lv = lineSel.value;
-        if (lv === "exact" || lv === "atLeast") { patch.spLine = ptToTwips(parseFloat(lineVal.value) || 12); patch.spLineRule = lv; }
+        if (!changed(lineSel, lineVal)) { /* as it is */ }
+        else if (lv === "exact" || lv === "atLeast") { patch.spLine = ptToTwips(parseFloat(lineVal.value) || 12); patch.spLineRule = lv; }
+        else if (lv === "multiple" || !changed(lineSel)) { patch.spLine = Math.round((parseFloat(lineVal.value) || 1) * 240); patch.spLineRule = "auto"; }
         else { patch.spLine = Math.round(parseFloat(lv) * 240); patch.spLineRule = "auto"; }
         done = true; resolve(patch);
       } },

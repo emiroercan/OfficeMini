@@ -171,7 +171,10 @@ export const clearFormatting: Command = (state, dispatch) => {
 export function forEachParagraph(state: EditorState, fn: (node: PMNode, pos: number) => void) {
   const seen = new Set<number>();
   for (const range of state.selection.ranges) {
-    state.doc.nodesBetween(range.$from.pos, range.$to.pos, (node, pos) => {
+    // Inside a text box the paragraph around the box is not the one meant.
+    const { $from, $to } = range, within = $from.depth ? $from.start($from.sharedDepth($to.pos)) - 1 : -1;
+    state.doc.nodesBetween($from.pos, $to.pos, (node, pos) => {
+      if (pos < within) return true;
       if (node.type === schema.nodes.paragraph) { if (!seen.has(pos)) { seen.add(pos); fn(node, pos); } return false; }
       return true;
     });
@@ -224,6 +227,14 @@ export function indentParagraphs(dir: 1 | -1): Command {
   });
 }
 
+/** Paragraph props without numbering. A list that comes from the style ("List Bullet") has to be switched off with 0. */
+function withoutList(props: ParaProps): ParaProps {
+  const np: ParaProps = { ...props, numId: null, ilvl: null };
+  if (np.pStyle && np.pStyle === listStyleId()) np.pStyle = null;
+  if (paragraphStyle(schema.nodes.paragraph.create({ props: np })).pPr.numId) np.numId = 0;
+  return np;
+}
+
 export function toggleList(kind: "bullet" | "decimal"): Command {
   return (state, dispatch) => {
     // Determine whether all selected paragraphs already are lists of this kind.
@@ -239,10 +250,7 @@ export function toggleList(kind: "bullet" | "decimal"): Command {
     const tr = state.tr;
     if (allOn) {
       for (const p of paras) {
-        const props = { ...(p.node.attrs.props as ParaProps) };
-        props.numId = null; props.ilvl = null;
-        if (props.pStyle && listStyleId() && props.pStyle === listStyleId()) props.pStyle = null;
-        tr.setNodeMarkup(p.pos, undefined, { ...p.node.attrs, props });
+        tr.setNodeMarkup(p.pos, undefined, { ...p.node.attrs, props: withoutList(p.node.attrs.props) });
       }
       if (dispatch) dispatch(tr);
       return true;
@@ -312,9 +320,7 @@ export const splitParagraph: Command = (state, dispatch) => {
   const marks = state.storedMarks || $from.marks();
   // Empty list item: Enter ends the list (Word).
   if (node.content.size === 0 && eff.numId && $from.parent === node) {
-    const np = { ...props, numId: null, ilvl: null };
-    const ls = listStyleId();
-    if (ls && np.pStyle === ls) np.pStyle = null;
+    const np = withoutList(props);
     delete np.indLeft; delete np.indHanging; delete np.indFirstLine;
     tr.setNodeMarkup(para.pos, undefined, { ...node.attrs, props: np });
     if (dispatch) dispatch(tr.scrollIntoView());
@@ -323,7 +329,7 @@ export const splitParagraph: Command = (state, dispatch) => {
   tr.deleteSelection();
   const $pos = tr.selection.$from;
   const atEnd = $pos.parentOffset === $pos.parent.content.size;
-  let attrs: Record<string, any> = { ...node.attrs, sectPr: null, pPr: node.attrs.pPr };
+  let attrs: Record<string, any> = { ...node.attrs };
   const newProps = { ...props };
   // Word: after a heading, the next paragraph uses the style's "next" style (usually Normal).
   const style = ctx.style(props.pStyle);
@@ -335,6 +341,8 @@ export const splitParagraph: Command = (state, dispatch) => {
   attrs = { ...attrs, props: newProps };
   // Keep the original paragraph's attrs for the first half, new attrs for the second.
   tr.split($pos.pos, 1, [{ type: schema.nodes.paragraph, attrs }]);
+  // A section break stands at the end of its section: it goes with the second half.
+  if (node.attrs.sectPr) { const at = $pos.before(); tr.setNodeMarkup(at, undefined, { ...tr.doc.nodeAt(at)!.attrs, sectPr: null }); }
   if (marks.length) tr.ensureMarks(marks);
   if (dispatch) dispatch(tr.scrollIntoView());
   return true;
@@ -348,19 +356,39 @@ export const backspaceListStart: Command = (state, dispatch) => {
   if (node.type !== schema.nodes.paragraph) return false;
   const eff = paragraphStyle(node).pPr;
   if (!eff.numId) return false;
-  const props = { ...(node.attrs.props as ParaProps), numId: null, ilvl: null };
+  // The paragraph style stays, so the text keeps its indent (Word).
+  const p = node.attrs.props as ParaProps, off = withoutList(p), props = { ...p, numId: off.numId, ilvl: null };
   if (dispatch) dispatch(state.tr.setNodeMarkup($from.before(), undefined, { ...node.attrs, props }));
   return true;
 };
 
+/** Joining paragraphs must not drop the section break the second one ends with. */
+export function keepSection(dir: 1 | -1, join: Command): Command {
+  return (state, dispatch, view) => {
+    const here = selectionParagraph(state);
+    const lower = here && (dir < 0 ? here.node : state.doc.resolve(here.pos + here.node.nodeSize).nodeAfter);
+    const sectPr = lower?.type === schema.nodes.paragraph ? lower.attrs.sectPr : null;
+    return join(state, dispatch && ((tr) => {
+      let there = !sectPr;
+      if (!there) tr.doc.descendants((n) => { if (n.attrs.sectPr === sectPr) there = true; return !there && !n.isTextblock; });
+      const $at = tr.selection.$from;
+      if (!there && $at.parent.type === schema.nodes.paragraph) tr.setNodeMarkup($at.before(), undefined, { ...$at.parent.attrs, sectPr });
+      dispatch(tr);
+    }), view);
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Links
 
+export function linkMark(href: string, tooltip: string | null = null): Mark {
+  return linkType.create({ href, rId: null, anchor: href.startsWith("#") ? href.slice(1) : null, tooltip, raw: null });
+}
 export function setLink(href: string): Command {
   return (state, dispatch) => {
     const { from, to, empty } = state.selection;
     const tr = state.tr;
-    const mark = linkType.create({ href, rId: null, anchor: href.startsWith("#") ? href.slice(1) : null, tooltip: null, raw: null });
+    const mark = linkMark(href);
     if (empty) {
       tr.insertText(href, from, to);
       tr.addMark(from, from + href.length, mark);
@@ -372,32 +400,35 @@ export function setLink(href: string): Command {
   };
 }
 
+/** The whole link the caret stands in. */
+export function linkRange(state: EditorState): { from: number; to: number } | null {
+  const { $from, from, empty } = state.selection, mark = empty ? linkType.isInSet($from.marks()) : null;
+  if (!mark) return null;
+  let found: { from: number; to: number } | null = null, start = -1;
+  $from.parent.forEach((child, offset) => {
+    const at = $from.start() + offset, end = at + child.nodeSize;
+    if (!child.marks.some((m) => m.eq(mark))) { start = -1; return; }
+    if (start < 0) start = at;
+    if (start <= from && end >= from) found = { from: start, to: end };   // grows over runs with other formatting
+  });
+  return found;
+}
+
 export const unsetLink: Command = (state, dispatch) => {
-  const { $from, from, to, empty } = state.selection;
+  const { from, to, empty } = state.selection;
   const tr = state.tr;
   if (empty) {
-    // Remove the link mark spanning the cursor.
-    const mark = linkType.isInSet($from.marks());
-    if (!mark) return false;
-    let start = from, end = from;
-    const parent = $from.parent, base = $from.start();
-    parent.forEach((child, offset) => {
-      const s = base + offset, e = s + child.nodeSize;
-      if (child.marks.some((m) => m.eq(mark))) { if (s <= from && e >= from) { start = Math.min(start, s); end = Math.max(end, e); } }
-    });
-    // Extend over adjacent nodes with the same mark
-    parent.forEach((child, offset) => {
-      const s = base + offset, e = s + child.nodeSize;
-      if (child.marks.some((m) => m.eq(mark)) && (e === start || s === end)) { start = Math.min(start, s); end = Math.max(end, e); }
-    });
-    tr.removeMark(start, end, linkType);
+    const link = linkRange(state);
+    if (!link) return false;
+    tr.removeMark(link.from, link.to, linkType);
   } else tr.removeMark(from, to, linkType);
   if (dispatch) dispatch(tr);
   return true;
 };
 
 export function linkAtSelection(state: EditorState): Mark | null {
-  const { $from } = state.selection;
+  const { $from, from, empty } = state.selection;
+  if (!empty) return linkType.isInSet(state.doc.nodeAt(from)?.marks || []) || null;
   return linkType.isInSet(state.storedMarks || $from.marks()) || null;
 }
 
@@ -421,13 +452,13 @@ export function isInTable(state: EditorState): boolean {
 export function countWords(doc: PMNode): { words: number; chars: number } {
   let words = 0, chars = 0;
   doc.descendants((node) => {
-    if (node.isText) {
-      const t = node.text || "";
-      chars += t.length;
-      const m = t.match(/[^\s ]+/g);
-      if (m) words += m.length;
-    }
-    return true;
+    if (!node.isTextblock) return true;
+    // Per paragraph: a word that is half bold is still one word.
+    let t = "";
+    node.forEach((n) => { if (n.isText) { t += n.text; chars += n.text!.length; } else if (n.attrs.kind !== "marker") t += " "; });
+    const m = t.match(/[^\s\u00a0]+/g);
+    if (m) words += m.length;
+    return true;   // text boxes
   });
   return { words, chars };
 }

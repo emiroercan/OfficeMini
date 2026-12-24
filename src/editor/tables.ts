@@ -45,9 +45,10 @@ export function insertTable(rows: number, cols: number): Command {
     let insertPos: number;
     if (para.type === schema.nodes.paragraph && para.content.size === 0) {
       insertPos = $from.before();
-      tr.replaceWith(insertPos, insertPos + para.nodeSize, [table, emptyParaLike(para)]);
+      const rest = emptyParaLike(para);
+      tr.replaceWith(insertPos, insertPos + para.nodeSize, [table, para.attrs.sectPr ? rest.type.create({ ...rest.attrs, sectPr: para.attrs.sectPr }) : rest]);
     } else {
-      insertPos = $from.after();
+      insertPos = $from.depth ? $from.after() : state.selection.to;   // depth 0: a whole block is selected
       tr.insert(insertPos, [table, emptyParaLike(para)]);
     }
     tr.setSelection(TextSelection.create(tr.doc, insertPos + 4));
@@ -57,7 +58,7 @@ export function insertTable(rows: number, cols: number): Command {
 }
 
 function emptyParaLike(para: PMNode): PMNode {
-  if (para.type === schema.nodes.paragraph) return schema.nodes.paragraph.create({ ...para.attrs, sectPr: null, pPr: null, props: { pStyle: (para.attrs.props as any).pStyle || null } });
+  if (para.type === schema.nodes.paragraph) return schema.nodes.paragraph.create({ ...para.attrs, src: null, sectPr: null, pPr: null, props: { pStyle: (para.attrs.props as any).pStyle || null } });
   return schema.nodes.paragraph.create();
 }
 

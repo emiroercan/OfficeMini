@@ -4,10 +4,10 @@
 // case folding and case-preserving replacement.
 import { Plugin, PluginKey, EditorState, Transaction, TextSelection } from "prosemirror-state";
 import { Decoration, DecorationSet, EditorView } from "prosemirror-view";
-import { Node as PMNode } from "prosemirror-model";
+import { Node as PMNode, Slice, Fragment } from "prosemirror-model";
 
 export interface FindOptions { caseSensitive: boolean; wholeWord: boolean; regex: boolean; preserveCase: boolean; }
-export interface Match { from: number; to: number; text: string; groups: string[]; }
+export interface Match { from: number; to: number; text: string; groups: string[]; groupRanges?: ({ from: number; to: number } | null)[]; }
 export interface FindState {
   query: string;
   opts: FindOptions;
@@ -38,12 +38,37 @@ export function foldString(s: string): string {
   return out;
 }
 
+/**
+ * Text as it is compared; positions stay the same. A search for "ankara'da" typed with a straight
+ * quote has to find the curly one the editor puts in, and a space finds a non-breaking one.
+ */
+function foldText(s: string, opts: FindOptions): string {
+  // With the i flag JavaScript pairs i with I, but neither with İ or ı.
+  if (opts.regex) return opts.caseSensitive ? s : s.replace(/[\u0130\u0131]/g, "i");
+  s = s.replace(/[\u2018\u2019\u201b\u02bc]/g, "'").replace(/[\u201c\u201d\u201f]/g, '"').replace(/[\u00a0\u202f]/g, " ");
+  return opts.caseSensitive ? s : foldString(s);
+}
+
 /** Build the search regex. Throws on an invalid regular expression. */
-export function buildRegex(query: string, opts: FindOptions): RegExp {
-  let src = opts.regex ? query : escapeRe(opts.caseSensitive ? query : foldString(query));
+export function buildRegex(query: string, opts: FindOptions, multiline = false): RegExp {
+  let src = opts.regex ? foldText(query, opts) : escapeRe(foldText(query, opts));
   if (opts.wholeWord) src = "(?<![\\p{L}\\p{N}_])(?:" + src + ")(?![\\p{L}\\p{N}_])";
-  const flags = "gu" + (opts.regex && !opts.caseSensitive ? "i" : "");
+  const flags = "gud" + (opts.regex && !opts.caseSensitive ? "i" : "") + (multiline ? "m" : "");
   return new RegExp(src, flags);
+}
+
+interface Hit { s: number; e: number; groups: ([number, number] | null)[]; }
+/** Every non-empty match in `text`, as offsets. */
+function hits(re: RegExp, text: string): Hit[] {
+  const out: Hit[] = [];
+  let m: RegExpExecArray | null;
+  re.lastIndex = 0;
+  while ((m = re.exec(text))) {
+    // Step over a whole character: from the middle of an emoji the same empty match comes back for ever.
+    if (!m[0].length) { re.lastIndex += (text.codePointAt(re.lastIndex) ?? 0) > 0xffff ? 2 : 1; continue; }
+    out.push({ s: m.index, e: m.index + m[0].length, groups: ((m as any).indices as ([number, number] | undefined)[]).slice(1).map((g) => g || null) });
+  }
+  return out;
 }
 
 export function findMatches(doc: PMNode, query: string, opts: FindOptions, scope: { from: number; to: number } | null): { matches: Match[]; error: string | null } {
@@ -51,7 +76,6 @@ export function findMatches(doc: PMNode, query: string, opts: FindOptions, scope
   if (!query) return { matches: out, error: null };
   let re: RegExp;
   try { re = buildRegex(query, opts); } catch (e) { return { matches: out, error: (e as Error).message.replace(/^Invalid regular expression: /, "") }; }
-  const fold = !opts.regex && !opts.caseSensitive;
   doc.descendants((node, pos) => {
     if (!node.isTextblock) return true;
     if (scope && (pos + node.nodeSize <= scope.from || pos >= scope.to)) return true;
@@ -62,39 +86,78 @@ export function findMatches(doc: PMNode, query: string, opts: FindOptions, scope
       if (child.isText) {
         const t = child.text || "";
         for (let i = 0; i < t.length; i++) map.push(base + i);
-        text += fold ? foldString(t) : t;
+        text += t;
       } else if (child.type.name === "tab") { map.push(base); text += "\t"; }
       else if (child.type.name === "hard_break") { map.push(base); text += "\n"; }
+      else if (isMarker(child)) return;   // a bookmark or comment mark in the middle of a word is not seen
       else { map.push(base); text += "￼"; }
     });
-    if (!text) return false;
-    re.lastIndex = 0;
-    let m: RegExpExecArray | null;
-    let guard = 0;
-    while ((m = re.exec(text)) && guard++ < 100000) {
-      if (m[0].length === 0) { re.lastIndex++; continue; }
-      const s = m.index, e = m.index + m[0].length;
-      const from = map[s], to = map[e - 1] + 1;
+    const range = (s: number, e: number) => (e > s ? { from: map[s], to: map[e - 1] + 1 } : null);
+    if (text) for (const h of hits(re, foldText(text, opts))) {
+      const { from, to } = range(h.s, h.e)!;
       if (scope && (from < scope.from || to > scope.to)) continue;
-      out.push({ from, to, text: node.textBetween(s, e, "\n", "￼") || m[0], groups: m.slice(1) });
+      out.push({ from, to, text: text.slice(h.s, h.e), groups: h.groups.map((g) => (g ? text.slice(g[0], g[1]) : "")), groupRanges: h.groups.map((g) => g && range(g[0], g[1])) });
     }
-    return false;
+    return true;   // text boxes sit inside paragraphs
   });
-  return { matches: out, error: null };
+  out.sort((a, b) => a.from - b.from);
+  // A match around a text box hides the ones in it: they cannot both be replaced.
+  let end = 0;
+  return { matches: out.filter((m) => m.from >= end && (end = m.to) > 0), error: null };
+}
+
+const isMarker = (n: PMNode) => n.type.name === "opaque_inline" && n.attrs.kind === "marker";
+
+/** Letter case of the replaced text, to be given to the new one. */
+function caseOf(original: string, replacement: string, opts: FindOptions): "upper" | "first" | null {
+  if (!opts.preserveCase || opts.caseSensitive || !replacement) return null;
+  const letters = original.replace(/[^\p{L}]/gu, "");
+  if (letters.length > 1 && letters === letters.toUpperCase()) return "upper";
+  return letters && letters[0] === letters[0].toUpperCase() && letters.slice(1) === letters.slice(1).toLowerCase() ? "first" : null;
+}
+/** İ or I for i? Turkish when either text has letters only Turkish uses. */
+function toUpper(s: string, original: string, replacement: string): string {
+  return /[İıĞğŞş]/.test(original + replacement) ? s.toLocaleUpperCase("tr") : s.toUpperCase();
+}
+
+/** The parts of a replacement: text, or the number of a group (0 = the whole match). */
+function parts(replacement: string, groups: number, opts: FindOptions): (string | number)[] {
+  if (!opts.regex) return [replacement];
+  const out: (string | number)[] = [];
+  // "$5" without a fifth group is five dollars.
+  for (const p of replacement.split(/(\$(?:\d|&|\$))/)) out.push(p === "$$" ? "$" : p === "$&" ? 0 : /^\$[1-9]$/.test(p) && +p[1] <= groups ? +p[1] : p);
+  return out;
 }
 
 /** Expand $1..$9 / $& in regex mode and adapt letter case when requested. */
 export function expandReplacement(m: Match, replacement: string, opts: FindOptions, original: string): string {
-  let r = replacement;
-  if (opts.regex) {
-    r = r.replace(/\$(\d|&|\$)/g, (_s, g) => g === "$" ? "$" : g === "&" ? original : (m.groups[parseInt(g, 10) - 1] ?? ""));
+  const r = parts(replacement, m.groups.length, opts).map((p) => (typeof p === "string" ? p : p ? m.groups[p - 1] : original)).join("");
+  const c = caseOf(original, r, opts);
+  return !c ? r : c === "upper" ? toUpper(r, original, r) : toUpper(r.charAt(0), original, r) + r.slice(1);
+}
+
+/** What replaces a match in the document: text that looks like the text it replaces. */
+function replacementFor(doc: PMNode, m: Match, replacement: string, opts: FindOptions): Fragment {
+  const out: PMNode[] = [], kept = new Set<PMNode>();
+  const marks = doc.nodeAt(m.from)!.marks;
+  const inside = (from: number, to: number) => doc.slice(from, to).content.content as PMNode[];
+  for (const p of parts(replacement, m.groups.length, opts)) {
+    if (typeof p === "string") { if (p) out.push(doc.type.schema.text(p, marks)); continue; }
+    // A group keeps its own formatting, tabs and pictures.
+    const g = p ? m.groupRanges?.[p - 1] : m;
+    if (g) for (const n of inside(g.from, g.to)) { out.push(n); kept.add(n); }
   }
-  if (opts.preserveCase && !opts.caseSensitive) {
-    const letters = original.replace(/[^\p{L}]/gu, "");
-    if (letters && letters === letters.toUpperCase() && letters.length > 1) r = r.toUpperCase();
-    else if (letters && letters[0] === letters[0].toUpperCase() && letters.slice(1) === letters.slice(1).toLowerCase()) r = r.charAt(0).toUpperCase() + r.slice(1);
-  }
-  return r;
+  const text = out.map((n) => n.text || "").join(""), c = caseOf(m.text, text, opts);
+  let first = true;
+  const cased = out.map((n) => {
+    if (!c || !n.isText) return n;
+    const t = c === "upper" ? toUpper(n.text!, m.text, text) : first ? toUpper(n.text!.charAt(0), m.text, text) + n.text!.slice(1) : n.text!;
+    first = false;
+    return t === n.text ? n : doc.type.schema.text(t, n.marks);
+  });
+  // Bookmarks, pictures and the like that stood between the replaced letters are not text to replace.
+  for (const n of inside(m.from, m.to)) if (!n.isText && !["tab", "hard_break"].includes(n.type.name) && !kept.has(n) && !out.some((k) => k.eq(n))) cased.push(n);
+  return Fragment.fromArray(cased);
 }
 
 function decorate(doc: PMNode, matches: Match[], current: number): DecorationSet {
@@ -171,9 +234,18 @@ export function findStep(view: EditorView, dir: 1 | -1): { ok: boolean; wrapped:
     idx = dir > 0 ? st.matches.findIndex((m) => m.from >= p) : st.matches.map((m) => m.to <= p).lastIndexOf(true);
     if (idx < 0) { idx = dir > 0 ? 0 : st.matches.length - 1; wrapped = true; }
   }
-  const m = st.matches[idx];
-  view.dispatch(view.state.tr.setMeta(findKey, { current: idx }).setMeta("addToHistory", false).setSelection(TextSelection.create(view.state.doc, m.from, m.to)).scrollIntoView());
+  goTo(view, idx);
   return { ok: true, wrapped };
+}
+
+function goTo(view: EditorView, idx: number) {
+  const m = getFind(view.state).matches[idx];
+  view.dispatch(view.state.tr.setMeta(findKey, { current: idx }).setMeta("addToHistory", false).setSelection(TextSelection.create(view.state.doc, m.from, m.to)).scrollIntoView());
+  // The editor only scrolls to its selection while it has the focus; here the find box has it.
+  const el = view.hasFocus() ? null : view.dom.querySelector(".om-find.cur");
+  if (!el || !el.scrollIntoView) return;
+  const r = el.getBoundingClientRect(), box = (view.dom.closest("#workspace") || document.documentElement).getBoundingClientRect();
+  if (r.top < box.top + 20 || r.bottom > Math.min(box.bottom, window.innerHeight) - 20 || r.left < box.left || r.right > box.right) el.scrollIntoView({ block: "center", inline: "nearest" });
 }
 
 /** Replace the current match (or jump to the next one if none is selected) and advance. */
@@ -183,29 +255,20 @@ export function replaceCurrent(view: EditorView, replacement: string): boolean {
   const sel = view.state.selection;
   const cur = st.current >= 0 ? st.matches[st.current] : null;
   if (!cur || sel.from !== cur.from || sel.to !== cur.to) { findStep(view, 1); return true; }
-  const text = expandReplacement(cur, replacement, st.opts, view.state.doc.textBetween(cur.from, cur.to, "\n"));
-  const marks = view.state.doc.resolve(cur.from).marks();
-  const tr: Transaction = view.state.tr.replaceWith(cur.from, cur.to, text ? view.state.schema.text(text, marks) : []);
-  view.dispatch(tr);
+  const content = replacementFor(view.state.doc, cur, replacement, st.opts);
+  view.dispatch(view.state.tr.replace(cur.from, cur.to, new Slice(content, 0, 0)));
   const after = getFind(view.state);
-  if (after.matches.length) {
-    let next = after.matches.findIndex((m) => m.from >= cur.from + text.length);
-    if (next < 0) next = 0;
-    const m = after.matches[next];
-    view.dispatch(view.state.tr.setMeta(findKey, { current: next }).setMeta("addToHistory", false).setSelection(TextSelection.create(view.state.doc, m.from, m.to)).scrollIntoView());
-  }
+  if (after.matches.length) goTo(view, Math.max(0, after.matches.findIndex((m) => m.from >= cur.from + content.size)));
   return true;
 }
 
 export function replaceAll(view: EditorView, replacement: string): number {
   const st = getFind(view.state);
   if (!st.matches.length) return 0;
-  const tr = view.state.tr;
+  const tr: Transaction = view.state.tr;
   for (let i = st.matches.length - 1; i >= 0; i--) {
     const m = st.matches[i];
-    const text = expandReplacement(m, replacement, st.opts, view.state.doc.textBetween(m.from, m.to, "\n"));
-    const marks = view.state.doc.resolve(m.from).marks();
-    tr.replaceWith(m.from, m.to, text ? view.state.schema.text(text, marks) : []);
+    tr.replace(m.from, m.to, new Slice(replacementFor(view.state.doc, m, replacement, st.opts), 0, 0));
   }
   view.dispatch(tr);
   return st.matches.length;
@@ -214,16 +277,14 @@ export function replaceAll(view: EditorView, replacement: string): number {
 // ---------------------------------------------------------------------------
 // Plain-text search used by the Markdown source editor (textarea).
 
-export function textareaFind(ta: HTMLTextAreaElement, query: string, opts: FindOptions, dir: 1 | -1): { count: number; index: number; wrapped: boolean; error: string | null } {
+type Range = { from: number; to: number };
+const textareaHits = (ta: HTMLTextAreaElement, query: string, opts: FindOptions, scope: Range | null) =>
+  hits(buildRegex(query, opts, true), foldText(ta.value, opts)).filter((h) => !scope || h.s >= scope.from && h.e <= scope.to);
+
+export function textareaFind(ta: HTMLTextAreaElement, query: string, opts: FindOptions, dir: 1 | -1, scope: Range | null = null): { count: number; index: number; wrapped: boolean; error: string | null } {
   if (!query) return { count: 0, index: -1, wrapped: false, error: null };
-  let re: RegExp;
-  try { re = buildRegex(query, opts); } catch (e) { return { count: 0, index: -1, wrapped: false, error: (e as Error).message }; }
-  const fold = !opts.regex && !opts.caseSensitive;
-  const hay = fold ? foldString(ta.value) : ta.value;
-  const all: { s: number; e: number }[] = [];
-  let m: RegExpExecArray | null;
-  re.lastIndex = 0;
-  while ((m = re.exec(hay))) { if (!m[0].length) { re.lastIndex++; continue; } all.push({ s: m.index, e: m.index + m[0].length }); }
+  let all: Hit[];
+  try { all = textareaHits(ta, query, opts, scope); } catch (e) { return { count: 0, index: -1, wrapped: false, error: (e as Error).message }; }
   if (!all.length) return { count: 0, index: -1, wrapped: false, error: null };
   const selS = ta.selectionStart, selE = ta.selectionEnd;
   const onCurrent = all.findIndex((x) => x.s === selS && x.e === selE);
@@ -241,33 +302,31 @@ export function textareaFind(ta: HTMLTextAreaElement, query: string, opts: FindO
   return { count: all.length, index: idx, wrapped, error: null };
 }
 
-export function textareaReplace(ta: HTMLTextAreaElement, query: string, replacement: string, opts: FindOptions, all: boolean): number {
-  let re: RegExp;
-  try { re = buildRegex(query, opts); } catch { return 0; }
-  const fold = !opts.regex && !opts.caseSensitive;
-  if (all) {
-    const hay = fold ? foldString(ta.value) : ta.value;
-    let out = "", last = 0, n = 0, m: RegExpExecArray | null;
-    re.lastIndex = 0;
-    while ((m = re.exec(hay))) {
-      if (!m[0].length) { re.lastIndex++; continue; }
-      const orig = ta.value.slice(m.index, m.index + m[0].length);
-      out += ta.value.slice(last, m.index) + expandReplacement({ from: 0, to: 0, text: orig, groups: m.slice(1) }, replacement, opts, orig);
-      last = m.index + m[0].length; n++;
-    }
-    out += ta.value.slice(last);
-    if (n) { ta.value = out; ta.dispatchEvent(new Event("input", { bubbles: true })); }
-    return n;
+/** Put text in place of a range the way typing does, so that Ctrl+Z takes it back. */
+export function textareaInsert(ta: HTMLTextAreaElement, from: number, to: number, text: string) {
+  ta.focus();
+  ta.setSelectionRange(from, to);
+  if (from === to && !text) return;
+  if (!(document.execCommand && document.execCommand(text ? "insertText" : "delete", false, text))) {
+    ta.setRangeText(text, from, to, "end");
+    ta.dispatchEvent(new Event("input", { bubbles: true }));
   }
-  const s = ta.selectionStart, e = ta.selectionEnd;
-  if (e <= s) return 0;
-  const orig = ta.value.slice(s, e);
-  const hay = fold ? foldString(orig) : orig;
-  re.lastIndex = 0;
-  const m = re.exec(hay);
-  if (!m || m.index !== 0 || m[0].length !== hay.length) return 0;
-  const rep = expandReplacement({ from: s, to: e, text: orig, groups: m.slice(1) }, replacement, opts, orig);
-  ta.setRangeText(rep, s, e, "end");
-  ta.dispatchEvent(new Event("input", { bubbles: true }));
-  return 1;
+}
+
+export function textareaReplace(ta: HTMLTextAreaElement, query: string, replacement: string, opts: FindOptions, all: boolean, scope: Range | null = null): number {
+  if (!query) return 0;
+  let found: Hit[];
+  try { found = textareaHits(ta, query, opts, scope); } catch { return 0; }
+  // Without "all": the match that is selected. A word selected by hand inside a longer one is not a whole word.
+  if (!all) found = found.filter((h) => h.s === ta.selectionStart && h.e === ta.selectionEnd);
+  if (!found.length) return 0;
+  const text = ta.value, start = found[0].s;
+  let out = "", last = start;
+  for (const h of found) {
+    const orig = text.slice(h.s, h.e);
+    out += text.slice(last, h.s) + expandReplacement({ from: 0, to: 0, text: orig, groups: h.groups.map((g) => (g ? text.slice(g[0], g[1]) : "")) }, replacement, opts, orig);
+    last = h.e;
+  }
+  textareaInsert(ta, start, last, out);
+  return found.length;
 }

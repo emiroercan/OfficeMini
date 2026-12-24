@@ -8,15 +8,16 @@ import { schema, SectProps, clearCssCaches } from "./schema";
 import { loadDocx, LoadedDoc, resolveDeferredMedia } from "./docx/parse";
 import { writeDocx } from "./docx/write";
 import { blankDocxBytes } from "./docx/template";
-import { ctx } from "./docx/styles";
-import { markdownToDoc, docToMarkdown } from "./md/markdown";
-import { createEditor, EditorHandle, requestPlainPaste, plainPasteArmed, selectPos, redrawView, setSmartTyping } from "./editor/editor";
+import { Package } from "./docx/zip";
+import { ctx, setContext } from "./docx/styles";
+import { parseMarkdown, docToMarkdown, carrySource, MdSource } from "./md/markdown";
+import { createEditor, EditorHandle, requestPlainPaste, plainPasteArmed, selectPos, redrawView, setSmartTyping, setImageBytes, isImageHtml, sliceText } from "./editor/editor";
 import { numberingKey } from "./editor/lists";
 import { setDarkMode } from "./docx/props";
 import { AppActions, Shortcut, keyLabel } from "./editor/keymap";
 import * as C from "./editor/commands";
 import * as T from "./editor/tables";
-import { getFind, setFindQuery, closeFind, findStep, replaceCurrent, replaceAll, FindOptions, DEFAULT_FIND_OPTIONS, textareaFind, textareaReplace } from "./editor/find";
+import { getFind, setFindQuery, closeFind, findStep, replaceCurrent, replaceAll, FindOptions, DEFAULT_FIND_OPTIONS, textareaFind, textareaReplace, textareaInsert } from "./editor/find";
 import { setZoomFactor, setHeaderFooters, setViewMode, paginationKey, pageAt, pageStartPos, relayout, resetHeaderFooterCache, setDefaultTabStop } from "./editor/pagination";
 import { showContextMenu, tableMenu, pasteFromClipboard, ContextActions } from "./editor/contextmenu";
 import { buildToolbar, ToolbarHandle, colorPopup } from "./ui/toolbar";
@@ -30,7 +31,9 @@ import { setPrintPageSize, printDocument } from "./print";
 import { ensureKatex, docHasMath, onMathReady, setMathDialog, insertMathCmd } from "./editor/math";
 import { applyReading, READING_THEMES, READING_FONTS, ReadingSettings } from "./ui/reading";
 import { isDarkMode } from "./docx/props";
-import { checkForUpdates } from "./updater";
+import { checkForUpdates, onBeforeUpdate } from "./updater";
+import { recoveryIdFor, claimRecovery, recoveriesInUse, copyBeforeClose } from "./recovery";
+import { onDialogClosed } from "./ui/dialog-core";
 import * as F from "./files";
 
 type Kind = "docx" | "md" | "new";
@@ -48,6 +51,8 @@ const app = {
   source: false,
   welcome: false,
   recoveryId: null as string | null,
+  format: F.PLAIN_TEXT,      // encoding and line ends of the text file that is open
+  md: [] as MdSource[],      // what the Markdown was read from, newest first (undo goes back to older text)
   pages: 1,
   settings: {} as F.Settings,
   shortcuts: [] as Shortcut[],
@@ -114,9 +119,13 @@ function installDocument(loaded: LoadedDoc, doc: PMNode, path: string | null, ki
 // ---------------------------------------------------------------------------
 // Welcome screen (start without a document) and crash recovery
 
-interface RecoveryEntry { id: string; path: string | null; name: string; file: string; savedAt: number; kind: "docx" | "md"; }
+/** `behind`: the original was changed after this copy was made. */
+interface RecoveryEntry { id: string; path: string | null; name: string; file: string; savedAt: number; kind: "docx" | "md" | "txt"; behind?: boolean; }
 
-function fileKind(path: string): "docx" | "md" { return F.extname(path) === "docx" ? "docx" : "md"; }
+const TEXT_EXT = ["md", "markdown", "txt"];
+function fileKind(path: string): "docx" | "md" { return TEXT_EXT.includes(F.extname(path)) ? "md" : "docx"; }
+/** Plain text, not Markdown: it is shown and saved without markup. */
+function isTxt(path = app.path): boolean { return !!path && F.extname(path) === "txt"; }
 function iconFor(path: string): { cls: string; letter: string } {
   const ext = F.extname(path);
   if (ext === "docx") return { cls: "docx", letter: "W" };
@@ -146,9 +155,9 @@ async function buildWelcome(recovered: RecoveryEntry[]) {
       const item = el("div", { class: "recent-item", title: r.path || "Unsaved document" });
       const ic = el("span", { class: "ri-icon " + r.kind }, r.kind === "docx" ? "W" : "M");
       const name = el("span", { class: "ri-name" }, r.name);
-      const when = el("span", { class: "ri-path", style: { direction: "ltr" } }, "autosaved " + new Date(r.savedAt).toLocaleString());
+      const when = el("span", { class: "ri-path", style: { direction: "ltr" } }, "autosaved " + new Date(r.savedAt).toLocaleString() + (r.behind ? " (the file is newer)" : ""));
       const x = el("span", { class: "ri-x", title: "Discard recovered copy" }, "✕");
-      x.addEventListener("click", async (e) => { e.stopPropagation(); await discardRecovery(r); item.remove(); if (!box.querySelector(".recent-item")) box.remove(); });
+      x.addEventListener("click", async (e) => { e.stopPropagation(); await discardRecovery(r.id); item.remove(); if (!box.querySelector(".recent-item")) box.remove(); });
       item.append(ic, name, when, x);
       item.addEventListener("click", () => openRecovered(r));
       box.append(item);
@@ -180,36 +189,32 @@ async function buildWelcome(recovered: RecoveryEntry[]) {
 function showWelcome() { app.welcome = true; $("welcome").hidden = false; }
 function hideWelcome() { if (!app.welcome) return; app.welcome = false; $("welcome").hidden = true; }
 
-function recoveryIdFor(path: string | null): string {
-  if (!path) return "untitled-" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
-  let h = 0;
-  for (let i = 0; i < path.length; i++) h = (h * 31 + path.charCodeAt(i)) >>> 0;
-  return "doc-" + h.toString(16) + "-" + F.basename(path).replace(/[^\w.-]+/g, "_").slice(0, 40);
+/** The document as a DOCX file. Writing adds pictures, links and lists to the package, so it gets a copy: what is deleted later must not stay in the file. */
+function docxBytes(ext?: string): Uint8Array {
+  const loaded = app.loaded!, { newAbstractNums, newNums } = ctx;
+  loaded.pkg.materialize();
+  try { return writeDocx({ ...loaded, pkg: new Package(new Map(loaded.pkg.parts)) }, view().state.doc, ext); }
+  finally { ctx.newAbstractNums = newAbstractNums; ctx.newNums = newNums; }
 }
 
-/** After a successful DOCX write, the written package becomes the base for further saves. */
-function rebaseLoaded(bytes: Uint8Array) {
-  const reloaded = loadDocx(bytes);
-  app.loaded = { ...reloaded, doc: view().state.doc };
-}
-
+let recoveryWrite: Promise<void> = Promise.resolve();
 /** Write a recovery copy of the current document; rejects when it cannot be written. */
 async function writeRecoveryCopy(): Promise<void> {
   const dir = await F.recoveryDir();
   if (!dir) throw new Error("no recovery directory");
-  if (!app.recoveryId) app.recoveryId = recoveryIdFor(app.path);
-  const kind: "docx" | "md" = app.kind === "md" ? "md" : "docx";
-  let bytes: Uint8Array;
-  if (kind === "md") {
-    const text = app.source ? sourceTextarea().value : docToMarkdown(view().state.doc, () => null).markdown;
-    bytes = new TextEncoder().encode(text);
-  } else {
-    if (!app.loaded) app.loaded = await loadBlank();
-    bytes = writeDocx(app.loaded, view().state.doc);
-    rebaseLoaded(bytes);
-  }
-  await F.writeFile(F.joinPath(dir, app.recoveryId + "." + kind), bytes);
-  await F.writeFile(F.joinPath(dir, app.recoveryId + ".json"), new TextEncoder().encode(JSON.stringify({ path: app.path, name: docName(), savedAt: Date.now(), kind })));
+  const id = app.recoveryId ||= recoveryIdFor(app.path);
+  const kind: "docx" | "md" | "txt" = app.kind !== "md" ? "docx" : isTxt() ? "txt" : "md";
+  const meta = JSON.stringify({ path: app.path, name: docName(), savedAt: Date.now(), kind });
+  const bytes = kind === "docx" ? docxBytes() : new TextEncoder().encode(recoveryText());
+  const file = (ext: string) => F.joinPath(dir, id + "." + ext);
+  // One after the other, and not once the document has been saved in the meantime.
+  const write = recoveryWrite.then(async () => {
+    if (app.recoveryId !== id) return;
+    await F.writeFile(file(kind), bytes);
+    await F.writeFile(file("json"), new TextEncoder().encode(meta));
+  });
+  recoveryWrite = write.catch(() => {});
+  return write;
 }
 
 /** Recovery copy of a dirty document, written every minute. */
@@ -220,20 +225,21 @@ async function autosaveTick() {
 }
 
 async function clearRecovery() {
-  if ((!F.isTauri && !F.isWeb) || !app.recoveryId) return;
-  const dir = await F.recoveryDir();
-  if (!dir) return;
-  for (const ext of ["docx", "md", "json"]) await F.deleteFile(F.joinPath(dir, app.recoveryId + "." + ext));
+  const id = app.recoveryId;
+  if ((!F.isTauri && !F.isWeb) || !id) return;
   app.recoveryId = null;
+  await recoveryWrite;   // a copy being written now would otherwise stay behind
+  await discardRecovery(id);
 }
 
-async function discardRecovery(r: RecoveryEntry) {
+async function discardRecovery(id: string) {
   const dir = await F.recoveryDir();
   if (!dir) return;
-  for (const ext of ["docx", "md", "json"]) await F.deleteFile(F.joinPath(dir, r.id + "." + ext));
+  // The description goes first: without it the rest is not offered any more.
+  for (const ext of ["json", "docx", "md", "txt"]) await F.deleteFile(F.joinPath(dir, id + "." + ext));
 }
 
-/** Recovery copies whose original was not saved afterwards. */
+/** Recovery copies no open window is responsible for. */
 async function findRecoveries(): Promise<RecoveryEntry[]> {
   if (!F.isTauri && !F.isWeb) return [];
   const dir = await F.recoveryDir();
@@ -248,23 +254,19 @@ async function findRecoveries(): Promise<RecoveryEntry[]> {
       const id = f.name.slice(0, -5);
       const data = files.find((x) => x.name === id + "." + meta.kind);
       if (!data) { await F.deleteFile(f.path); continue; }
-      // Stale if the original has been saved since the recovery copy was written.
-      if (meta.path) {
-        const mt = await F.fileMtime(meta.path);
-        if (mt !== null && mt * 1000 >= meta.savedAt - 1500) { await discardRecovery({ id, path: meta.path, name: "", file: data.path, savedAt: 0, kind: meta.kind }); continue; }
-      }
-      out.push({ id, path: meta.path || null, name: meta.name || data.name, file: data.path, savedAt: meta.savedAt || f.mtime * 1000, kind: meta.kind === "md" ? "md" : "docx" });
+      // Saving removes the copy. If the original is newer all the same, something else wrote it: the copy may hold the only version of the work.
+      const mt = meta.path ? await F.fileMtime(meta.path) : null;
+      out.push({ id, path: meta.path || null, name: meta.name || data.name, file: data.path, savedAt: meta.savedAt || f.mtime * 1000, kind: meta.kind === "md" || meta.kind === "txt" ? meta.kind : "docx", behind: mt !== null && mt * 1000 >= meta.savedAt - 1500 });
     } catch { /* ignore broken sidecar */ }
   }
-  return out.sort((a, b) => b.savedAt - a.savedAt);
+  if (!out.length) return out;
+  const used = await recoveriesInUse();
+  return out.filter((r) => !used.has(r.id)).sort((a, b) => b.savedAt - a.savedAt);
 }
 
 async function openRecovered(r: RecoveryEntry) {
-  await openPath(r.file);
-  app.path = r.path;
-  app.kind = r.path ? fileKind(r.path) : "new";
-  app.recoveryId = r.id;
-  if (r.path) { const list = (app.settings.recent || []).filter((p) => p !== r.file); app.settings.recent = list; F.saveSettings(app.settings); }
+  // If the copy cannot be read, what is open now must not take the original's name: the next save would replace it.
+  if (!(await openPath(r.file, r))) return;
   setDirty(true);
   updateTitle();
   app.status?.flash("Recovered copy opened - save to keep it");
@@ -274,58 +276,89 @@ async function openRecovered(r: RecoveryEntry) {
 async function offerRecoveryFor(path: string) {
   const entries = await findRecoveries();
   const r = entries.find((e) => e.path === path);
-  if (!r) return;
+  if (!r || app.path !== path) return;
   showDialog("Recovered version found", el("div", null,
-    el("p", null, `An autosaved copy of "${F.basename(path)}" from ${new Date(r.savedAt).toLocaleString()} is newer than the file on disk.`),
+    el("p", null, `An autosaved copy of "${F.basename(path)}" from ${new Date(r.savedAt).toLocaleString()} ${r.behind ? "was never saved. The file on disk has been changed since then." : "is newer than the file on disk."}`),
     el("p", { style: { color: "var(--ui-muted)" } }, "Open the recovered copy, or discard it and keep the file as it is.")), [
-    { label: "Discard copy", action: () => { discardRecovery(r); } },
+    { label: "Discard copy", action: () => { discardRecovery(r.id); } },
     { label: "Open recovered copy", primary: true, action: () => { openRecovered(r); } },
   ]);
 }
 
-const SHEET_EXT = ["xlsx", "xlsm", "xltx", "csv", "tsv"];
+const SHEET_EXT = ["xlsx", "xlsm", "xltx", "xltm", "csv", "tsv"];
 
-async function openPath(path: string) {
+/** Leave the source view without taking its text over: another document is coming. */
+function dropSourceView() {
+  if (!app.source) return;
+  if (findVisible) hideFind();
+  app.source = false;
+  $("workspace").classList.remove("source");
+  $("toolbar").classList.remove("disabled");
+}
+
+/** Open a file in this window; `rec`: it is the recovery copy of another one. Returns whether it worked. */
+async function openPath(path: string, rec?: RecoveryEntry): Promise<boolean> {
   const ext0 = F.extname(path);
   if (SHEET_EXT.includes(ext0)) {
     // Spreadsheets belong to the Sheets editor: reuse this window when it holds nothing, else open a new one.
     if (!app.dirty && (!app.path || app.kind === "new")) location.search = "?file=" + encodeURIComponent(path);
     else F.openInNewWindow(path);
-    return;
+    return true;
   }
-  const t0 = performance.now();
+  const t0 = performance.now(), before = ctx;
   app.loading = true;
   try {
-    const ext = F.extname(path);
+    const ext = F.extname(path), as = rec ? rec.path : path;
     const bytes = await F.readFile(path);
     if (ext === "docx" || ext === "docm" || ext === "dotx") {
       const loaded = loadDocx(bytes);
-      if (app.source) { app.source = false; $("workspace").classList.remove("source"); }
-      installDocument(loaded, loaded.doc, path, "docx");
+      dropSourceView();
+      installDocument(loaded, loaded.doc, as, rec && !as ? "new" : "docx");
       loadDeferredImages(loaded);
-    } else if (ext === "md" || ext === "markdown" || ext === "txt") {
+    } else if (TEXT_EXT.includes(ext)) {
+      let { text, format } = F.decodeText(bytes);
+      // The copy is always UTF-8; the file it goes back to may not be.
+      if (rec?.path) try { format = F.decodeText(await F.readFile(rec.path)).format; } catch { /* the original is gone */ }
       const blank = await loadBlank();
-      const text = new TextDecoder("utf-8").decode(bytes);
-      const doc = ext === "txt" ? textToDoc(text) : markdownToDoc(text);
+      const { doc, source } = ext === "txt" ? { doc: textToDoc(text), source: null } : parseMarkdown(text);
       // Formulas are typeset before the first paint, so the page layout does not jump.
       if (docHasMath(doc)) await ensureKatex();
-      if (app.source) { app.source = false; $("workspace").classList.remove("source"); }
-      installDocument(blank, doc, path, "md");
-      if (ext !== "txt") await resolveRelativeImages(F.dirname(path));
+      dropSourceView();
+      installDocument(blank, doc, as, rec && !as ? "new" : "md");
+      app.format = format;
+      // Pictures that were in no file yet travel inside the copy; its text has to be written anew.
+      app.md = source && !(rec && text.includes(CARRIED)) ? [source] : [];
+      app.loading = false;
+      if (source) await loadImages(F.dirname(as || path));
     } else {
       throw new Error("Unsupported file type: ." + ext);
     }
-    addRecent(path);
     hideWelcome();
-    app.recoveryId = null;
+    app.recoveryId = rec ? rec.id : null;
+    if (rec) return true;
+    addRecent(path);
     app.status?.flash(`Opened in ${Math.round(performance.now() - t0)} ms`);
     offerRecoveryFor(path);
+    return true;
   } catch (e) {
     console.error(e);
+    if (app.loaded?.ctx === before) setContext(before);   // the document still open goes on with its own styles
     await F.showMessage("Could not open the file.\n\n" + (e as Error).message, "OfficeMini", "error");
+    return false;
   } finally {
     app.loading = false;
   }
+}
+
+let opening: Promise<void> = Promise.resolve();
+/** Open files: the first in this window when it holds nothing, the others in windows of their own. */
+function openFiles(paths: string[]): Promise<void> {
+  return opening = opening.then(async () => {
+    const reuse = !app.dirty && (!app.path || app.kind === "new") && !C.docHasContent(view().state.doc);
+    // The first comes last: a spreadsheet replaces this page, and the rest would not be opened.
+    for (const p of reuse ? paths.slice(1) : paths) await F.openInNewWindow(p);
+    if (reuse && paths.length) await openPath(paths[0]);
+  }).catch((e) => console.error(e));
 }
 
 /** Large images are inflated after first paint; swap their placeholders for the real bitmaps. */
@@ -344,7 +377,7 @@ function loadDeferredImages(loaded: LoadedDoc) {
 }
 
 function mediaBytes(a: any): { bytes: Uint8Array; ext: string } | null {
-  if (a.media) return { bytes: a.media.bytes, ext: a.media.ext };
+  if (a.media?.bytes) return { bytes: a.media.bytes, ext: a.media.ext };
   if (a.rId && app.loaded) {
     const m = app.loaded.media.get(a.rId);
     if (m) {
@@ -361,7 +394,7 @@ function textToDoc(text: string): PMNode {
     line.split("\t").forEach((seg, i) => { if (i > 0) inline.push(schema.nodes.tab.create()); if (seg) inline.push(schema.text(seg)); });
     return schema.nodes.paragraph.create({ props: {} }, inline);
   });
-  return schema.nodes.doc.create({ sect: app.handle ? view().state.doc.attrs.sect : undefined }, paras.length ? paras : [schema.nodes.paragraph.create()]);
+  return schema.nodes.doc.create(null, paras);
 }
 
 async function newDocument() {
@@ -375,12 +408,7 @@ async function newDocument() {
 async function openFile() {
   const paths = await F.openDialog();
   if (!paths || !paths.length) return;
-  // Reuse this window only when it holds an untouched empty document; otherwise open new windows.
-  const reusable = !app.dirty && app.kind === "new" && !C.docHasContent(view().state.doc);
-  for (let i = 0; i < paths.length; i++) {
-    if (i === 0 && reusable) await openPath(paths[0]);
-    else await F.openInNewWindow(paths[i]);
-  }
+  await openFiles(paths);
 }
 
 // ---------------------------------------------------------------------------
@@ -396,60 +424,126 @@ async function save(): Promise<boolean> {
 
 async function saveAs(): Promise<boolean> {
   const defaultName = app.path ? F.basename(app.path) : "Document.docx";
-  const filters = app.kind === "md"
-    ? [{ name: "Markdown", extensions: ["md"] }, { name: "Word Document", extensions: ["docx"] }]
-    : [{ name: "Word Document", extensions: ["docx"] }, { name: "Markdown", extensions: ["md"] }];
-  const target = await F.saveDialog(app.path ? app.path : defaultName, filters);
+  const word = { name: "Word Document", extensions: ["docx"] }, md = { name: "Markdown", extensions: ["md", "markdown"] }, txt = { name: "Plain text", extensions: ["txt"] };
+  const target = await F.saveDialog(app.path ? app.path : defaultName, isTxt() ? [txt, word, md] : app.kind === "md" ? [md, word, txt] : [word, md, txt]);
   if (!target) return false;
+  const wasKind = app.kind;
   const ok = await writeTo(target);
-  if (ok) { app.path = target; app.kind = F.extname(target) === "md" ? "md" : "docx"; updateTitle(); addRecent(target); }
+  if (ok) {
+    app.path = target; app.kind = fileKind(target); updateTitle(); addRecent(target);
+    if (wasKind !== app.kind) repaintDocument();
+    updateStatus();
+  }
   return ok;
 }
+
+/** What the user sees now: the source text, or the document. Compared by identity to notice typing. */
+const content = (): string | PMNode => (app.source ? sourceTextarea().value : view().state.doc);
 
 async function writeTo(path: string): Promise<boolean> {
   const t0 = performance.now();
   try {
     const ext = F.extname(path);
-    if (app.source && (ext === "md" || ext === "markdown")) {
-      // Source mode: the text area is the truth; write it as-is (plus any images it references).
-      const text = sourceTextarea().value;
-      await F.writeFile(path, new TextEncoder().encode(text));
-      const dir = F.dirname(path);
-      for (const [name, m] of sourceMediaMap) if (text.includes(name)) await F.writeFile(F.joinPath(dir, name), m.bytes);
-      setDirty(false);
-      app.status?.flash(`Saved in ${Math.round(performance.now() - t0)} ms`);
-      return true;
-    }
-    if (app.source) leaveSourceView();
-    const doc = view().state.doc;
-    if (ext === "md" || ext === "markdown") {
-      const dir = F.dirname(path);
-      const base = F.basename(path).replace(/\.(md|markdown)$/i, "");
-      let n = 0;
-      const res = docToMarkdown(doc, (node) => {
-        const mb = mediaBytes(node.attrs);
-        if (!mb) return null;
-        n++;
-        return { name: `${base}_files/image${n}.${mb.ext}`, bytes: mb.bytes };
-      });
-      await F.writeFile(path, new TextEncoder().encode(res.markdown));
-      for (const a of res.assets) await F.writeFile(F.joinPath(dir, a.name.replace("/", dir.includes("\\") ? "\\" : "/")), a.bytes);
+    if (app.source && !TEXT_EXT.includes(ext)) leaveSourceView();
+    const saved = content();
+    let note = "";
+    if (TEXT_EXT.includes(ext)) {
+      const base = F.basename(path).replace(/\.[^.]+$/, "");
+      const text = app.source ? sourceTextarea().value : ext === "txt" ? plainText() : markdownText(base);
+      if (ext !== "txt" && !(await savePictures(F.dirname(path), base, app.source ? text : null))) note = "Saved without its pictures: a web page cannot write next to the file";
+      await F.writeFile(path, F.encodeText(text, app.format));
+      if (ext === "txt" && !isTxt()) note = "Saved as plain text, without formatting";
     } else {
       if (!app.loaded) app.loaded = await loadBlank();
-      const bytes = writeDocx(app.loaded, doc);
-      await F.writeFile(path, bytes);
-      // The written package is now the base for future saves (fresh rels/media ids).
-      rebaseLoaded(bytes);
+      await F.writeFile(path, docxBytes(ext));
     }
-    setDirty(false);
-    clearRecovery();
-    app.status?.flash(`Saved in ${Math.round(performance.now() - t0)} ms`);
+    // What was typed while the file was being written is not in it.
+    if (content() === saved) setDirty(false);
+    await clearRecovery();
+    app.status?.flash(note || `Saved in ${Math.round(performance.now() - t0)} ms`);
     return true;
   } catch (e) {
     console.error(e);
     await F.showMessage("Could not save the file.\n\n" + (e as Error).message, "OfficeMini", "error");
     return false;
   }
+}
+
+// ---- Markdown and plain text ----
+
+const plainText = (): string => sliceText(view().state.doc.slice(0, view().state.doc.content.size));
+
+/** The text the document was read from, or an older one it went back to with undo. */
+function mdSource(): MdSource | null {
+  const kids = new Set<PMNode>();
+  view().state.doc.forEach((n) => { kids.add(n); });
+  const score = (s: MdSource) => s.groups.reduce((n, g) => n + (g.nodes.length && kids.has(g.nodes[0]) ? 1 : 0), 0);
+  return app.md.reduce<MdSource | null>((best, s) => (!best || score(s) > score(best) ? s : best), null);
+}
+
+/** A picture's file name comes from its content: never the name of another picture, and the same at every save. */
+const imageNames = new WeakMap<Uint8Array, string>();
+function imageName(bytes: Uint8Array): string {
+  let name = imageNames.get(bytes);
+  if (!name) {
+    let h = 0x811c9dc5;
+    for (const b of bytes) h = Math.imul(h ^ b, 0x01000193) >>> 0;
+    imageNames.set(bytes, name = h.toString(16).padStart(8, "0") + (bytes.length % 0x10000).toString(16).padStart(4, "0"));
+  }
+  return name;
+}
+/** How the Markdown refers to a picture: the way the file does, or a new file beside it. */
+function imageRef(a: any, base: string): string | null {
+  if (a.media?.ref) return a.media.ref;
+  const mb = mediaBytes(a);
+  return mb && `${base.replace(/[%#?]/g, encodeURIComponent)}-${imageName(mb.bytes)}.${mb.ext}`;
+}
+const refPath = (ref: string): string => { try { return decodeURIComponent(ref); } catch { return ref; } };
+
+function markdownText(base: string): string {
+  return docToMarkdown(view().state.doc, (n) => { const ref = imageRef(n.attrs, base); return ref ? { name: ref } : null; }, mdSource()).markdown;
+}
+
+const stored = new WeakSet<Uint8Array>();   // pictures that are known to be in a file
+/** Write the pictures a Markdown file in `dir` needs and does not have. False when the platform cannot. */
+async function savePictures(dir: string, base: string, source: string | null): Promise<boolean> {
+  const need = new Map<string, Uint8Array>();
+  if (source !== null) { for (const [ref, m] of sourceImages) if (m.bytes && (source.includes(ref) || source.includes(refPath(ref)))) need.set(ref, m.bytes); }
+  else view().state.doc.descendants((n) => {
+    const mb = n.type === schema.nodes.image ? mediaBytes(n.attrs) : null, ref = mb && imageRef(n.attrs, base);
+    if (ref) need.set(ref, mb!.bytes);
+  });
+  const moved = !app.path || F.dirname(app.path) !== dir;
+  for (const [ref, bytes] of need) {
+    if (/^([a-z][a-z0-9+.-]*:|[\\/])/i.test(ref) || refPath(ref).split(/[\\/]/).includes("..") || stored.has(bytes) && !moved) continue;
+    if (__WEB_BUILD__) return false;
+    const file = F.joinPath(dir, refPath(ref).replace(/\//g, dir.includes("\\") ? "\\" : "/"));
+    // A picture from another folder keeps its place; if the folder for it is not there, the reference stays as it was.
+    try { if (!(await F.fileExists(file))) await F.writeFile(file, bytes); stored.add(bytes); }
+    catch (e) { if (!stored.has(bytes)) throw e; console.warn("picture not copied", file, e); }
+  }
+  return true;
+}
+
+const CARRIED = ";om=1;base64,";   // a picture inside a recovery copy because it is in no file yet
+/** Text for a recovery copy: complete by itself, also with pictures that are not saved anywhere. */
+function recoveryText(): string {
+  if (isTxt()) return app.source ? sourceTextarea().value : plainText();
+  const inline = (m: { bytes: Uint8Array; ext: string }) => {
+    let bin = "";
+    for (let i = 0; i < m.bytes.length; i += 0x8000) bin += String.fromCharCode(...m.bytes.subarray(i, i + 0x8000));
+    return `data:image/${m.ext === "svg" ? "svg+xml" : m.ext}${CARRIED}${btoa(bin)}`;
+  };
+  const fresh = (m: { bytes: Uint8Array | null }, ref: string | undefined) => !!m.bytes && !stored.has(m.bytes) && !/^data:/i.test(ref || "");
+  const missing = new Map<string, { bytes: Uint8Array; ext: string }>();   // in the text already, but not on disk
+  if (app.source) { for (const [ref, m] of sourceImages) if (fresh(m, ref)) missing.set(ref, m as any); }
+  let text = app.source ? sourceTextarea().value : docToMarkdown(view().state.doc, (n) => {
+    const mb = mediaBytes(n.attrs), ref = n.attrs.media?.ref;
+    return !mb ? null : ref ? { name: ref } : { name: inline(mb) };
+  }, mdSource()).markdown;
+  if (!app.source) view().state.doc.descendants((n) => { const m = n.attrs.media; if (m?.ref && fresh(m, m.ref)) missing.set(m.ref, m); });
+  for (const [ref, m] of missing) text = text.split(ref).join(inline(m));
+  return text;
 }
 
 /** Returns true when it is OK to discard the current document. */
@@ -459,8 +553,8 @@ async function confirmDiscard(): Promise<boolean> {
     let decided = false;
     showDialog("Save changes?", el("div", null, el("p", null, `Save changes to "${docName()}"?`), el("p", { style: { color: "var(--ui-muted)" } }, "Your changes will be lost if you don't save them.")), [
       { label: "Cancel", action: () => { decided = true; resolve(false); } },
-      { label: "Don't Save", action: () => { decided = true; clearRecovery(); resolve(true); } },
-      { label: "Save", primary: true, action: () => { decided = true; save().then(resolve); } },
+      { label: "Don't Save", action: () => { decided = true; clearRecovery().finally(() => resolve(true)); } },
+      { label: "Save", primary: true, action: () => { decided = true; save().then((ok) => resolve(ok && !app.dirty)); } },
     ], { onClose: () => { if (!decided) resolve(false); } });
   });
 }
@@ -614,20 +708,29 @@ function buildFindbar() {
   const persist = () => { app.settings.findOptions = { ...opts }; F.saveSettings(app.settings); };
   let timer = 0;
   const scope = () => {
-    if (!inSelection) return null;
-    const sel = view().state.selection;
-    return sel.empty ? null : { from: sel.from, to: sel.to };
+    const ta = app.source ? sourceTextarea() : null, sel = view().state.selection;
+    const [from, to] = ta ? [ta.selectionStart, ta.selectionEnd] : [sel.from, sel.to];
+    return to > from ? { from, to } : null;
   };
   let lockedScope: { from: number; to: number } | null = null;
+  let foundAt = "";   // the match last selected in the source view
   const apply = () => {
-    if (app.source) { refresh(); return; }
-    if (inSelection && !lockedScope) lockedScope = scope();
+    clearTimeout(timer); timer = 0;
+    // The document keeps its scope in step with edits: replacing makes the selection longer or shorter.
+    const now = app.source ? null : getFind(view().state);
     if (!inSelection) lockedScope = null;
+    else if (!lockedScope) lockedScope = scope();
+    else if (now?.active && now.scope) lockedScope = now.scope;
+    if (app.source) { refresh(); return; }
     setFindQuery(view(), { query: input.value, opts: { ...opts }, scope: lockedScope });
   };
+  /** Search for what the box says now: Enter can come before the typing delay is over, or another document has opened. */
+  const sync = () => { if (timer || !app.source && (!getFind(view().state).active || getFind(view().state).query !== input.value)) apply(); };
   const step = (dir: 1 | -1) => {
+    sync();
     if (app.source) {
-      const r = textareaFind(sourceTextarea(), input.value, opts, dir);
+      const ta = sourceTextarea(), r = textareaFind(ta, input.value, opts, dir, lockedScope);
+      foundAt = r.count ? ta.selectionStart + ":" + ta.selectionEnd : "";
       count.textContent = r.error ? "Invalid pattern" : r.count ? `${r.index + 1} of ${r.count}` : (input.value ? "No results" : "");
       hint.textContent = r.wrapped ? (dir > 0 ? "Wrapped to top" : "Wrapped to end") : "";
       input.focus();
@@ -646,8 +749,7 @@ function buildFindbar() {
       if (k === "a") { e.preventDefault(); doReplaceAll(); return true; }
     }
     if (e.key === "Escape") { e.preventDefault(); hideFind(); return true; }
-    if (e.key === "F3") { e.preventDefault(); step(e.shiftKey ? -1 : 1); return true; }
-    return false;
+    return false;   // F3 works everywhere: see installGlobalKeys
   };
   input.addEventListener("keydown", (e) => {
     if (keys(e)) return;
@@ -659,13 +761,22 @@ function buildFindbar() {
     if (e.key === "Enter") { e.preventDefault(); if (e.ctrlKey) doReplaceAll(); else doReplace(); }
     else if (e.key === "Tab" && e.shiftKey) { e.preventDefault(); input.focus(); input.select(); }
   });
+  const replaceInSource = (all: boolean) => {
+    const ta = sourceTextarea(), len = ta.value.length, box = document.activeElement as HTMLElement | null;
+    const n = textareaReplace(ta, input.value, replaceIn.value, opts, all, lockedScope);
+    if (lockedScope) lockedScope = { from: lockedScope.from, to: lockedScope.to + ta.value.length - len };
+    box?.focus();
+    return n;
+  };
   const doReplace = () => {
-    if (app.source) { const n = textareaReplace(sourceTextarea(), input.value, replaceIn.value, opts, false); if (!n) step(1); else step(1); return; }
+    sync();
+    if (app.source) { const box = document.activeElement as HTMLElement | null; replaceInSource(false); step(1); box?.focus(); return; }
     replaceCurrent(view(), replaceIn.value);
     refresh();
   };
   const doReplaceAll = () => {
-    const n = app.source ? textareaReplace(sourceTextarea(), input.value, replaceIn.value, opts, true) : replaceAll(view(), replaceIn.value);
+    sync();
+    const n = app.source ? replaceInSource(true) : replaceAll(view(), replaceIn.value);
     app.status?.flash(`Replaced ${n} occurrence${n === 1 ? "" : "s"}`);
     hint.textContent = `Replaced ${n}`;
     refresh();
@@ -683,22 +794,29 @@ function buildFindbar() {
     count.textContent = st.error ? "Invalid pattern" : st.matches.length ? `${st.current + 1} of ${st.matches.length}` : "No results";
     if (st.error) hint.textContent = st.error;
   };
+  /** Selected text as something to search for; in regex mode its brackets and dots are meant literally. */
+  const asQuery = (t: string) => (opts.regex ? t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") : t);
   return {
     show(replace: boolean) {
+      // Ctrl+H on a match that was just found: go on with the same search, also when it is limited to a selection.
+      const hit = findVisible && !app.source ? getFind(view().state).matches[getFind(view().state).current] : null, at = view().state.selection;
+      const going = !!hit && hit.from === at.from && hit.to === at.to, wasVisible = findVisible;
       findVisible = true; findReplaceMode = replace;
       bar.hidden = false;
       replaceRow.style.display = replace ? "inline-flex" : "none";
       hint.textContent = "";
-      if (!app.source) {
+      if (going) { /* keep the query and the scope */ }
+      else if (!app.source) {
         const sel = view().state.selection;
-        const selected = !sel.empty && sel.to - sel.from < 200 ? view().state.doc.textBetween(sel.from, sel.to, " ") : "";
+        const selected = !sel.empty && sel.to - sel.from < 200 ? view().state.doc.textBetween(sel.from, sel.to, "\n", (n) => (n.type === schema.nodes.tab ? "\t" : n.type === schema.nodes.hard_break ? "\n" : "")) : "";
         // A multi-line selection becomes the search scope; a short one becomes the query.
         if (!sel.empty && (sel.to - sel.from >= 200 || selected.includes("\n"))) { inSelection = true; selCb.input.checked = true; lockedScope = { from: sel.from, to: sel.to }; }
-        else if (selected.trim()) { input.value = selected; inSelection = false; selCb.input.checked = false; lockedScope = null; }
+        else if (selected.trim()) { input.value = asQuery(selected); inSelection = false; selCb.input.checked = false; lockedScope = null; }
       } else {
         const ta = sourceTextarea();
-        const s = ta.value.slice(ta.selectionStart, ta.selectionEnd);
-        if (s && s.length < 200 && !s.includes("\n")) input.value = s;
+        const s = wasVisible && foundAt === ta.selectionStart + ":" + ta.selectionEnd ? "" : ta.value.slice(ta.selectionStart, ta.selectionEnd);
+        if (s.includes("\n") || s.length >= 200) { inSelection = true; selCb.input.checked = true; lockedScope = { from: ta.selectionStart, to: ta.selectionEnd }; }
+        else if (s) { input.value = asQuery(s); inSelection = false; selCb.input.checked = false; lockedScope = null; }
       }
       apply();
       refresh();
@@ -733,9 +851,7 @@ async function insertImageBytes(bytes: Uint8Array, ext: string, name = "Picture"
   const url = URL.createObjectURL(new Blob([bytes as BlobPart], { type: mime }));
   let w = 300, h = 200;
   try { const s = await imageSize(url); w = s.w; h = s.h; } catch { /* keep defaults */ }
-  const sect = view().state.doc.attrs.sect as SectProps;
-  const maxW = twipsToPx(sect.pgW - sect.marL - sect.marR);
-  if (w > maxW) { h = h * (maxW / w); w = maxW; }
+  ({ w, h } = pictureSize(w, h));
   const node = schema.nodes.image.create({ src: url, w: Math.round(w), h: Math.round(h), rId: null, raw: null, kind: "inline", name, alt: name, media: { ext, bytes }, ext, origW: Math.round(w), origH: Math.round(h) });
   view().dispatch(view().state.tr.replaceSelectionWith(node).scrollIntoView());
   view().focus();
@@ -748,29 +864,19 @@ async function insertTableDialog() {
 }
 
 async function insertLink() {
-  const state = view().state;
-  const existing = C.linkAtSelection(state);
-  const sel = state.selection;
-  const selectedText = sel.empty ? "" : state.doc.textBetween(sel.from, sel.to, " ");
-  const r = await linkDialog(existing?.attrs.href || "", selectedText, !sel.empty);
-  if (!r) return;
-  if (sel.empty && !existing) {
-    const text = r.text || r.href;
-    const tr = state.tr.insertText(text, sel.from, sel.to);
-    tr.addMark(sel.from, sel.from + text.length, schema.marks.link.create({ href: r.href }));
-    view().dispatch(tr);
-  } else if (existing && sel.empty) {
-    // Update the link mark around the cursor.
-    run(C.unsetLink, false);
-    const s2 = view().state;
-    // re-find the range: unsetLink removed the mark; simplest is to re-add over the word range
-    const $f = s2.selection.$from;
-    const parent = $f.parent, base = $f.start();
-    let from = $f.pos, to = $f.pos;
-    parent.forEach((child, off) => { const s = base + off, e = s + child.nodeSize; if (s <= $f.pos && e >= $f.pos && child.isText) { from = s; to = e; } });
-    view().dispatch(s2.tr.addMark(from, to, schema.marks.link.create({ href: r.href })));
-  } else {
-    run(C.setLink(r.href), false);
+  const { state } = view(), sel = state.selection, link = C.linkAtSelection(state)?.attrs;
+  const { from, to } = C.linkRange(state) || sel, text = state.doc.textBetween(from, to, " ");
+  const r = await linkDialog(link ? link.href || (link.anchor ? "#" + link.anchor : "") : "", text, !sel.empty);
+  if (r) {
+    const tr = view().state.tr;
+    let end = to;
+    if (sel.empty && (from === to || r.text && r.text !== text)) {
+      // New text, or the text of the link the caret is in.
+      const t = r.text || r.href, marks = from === to ? view().state.storedMarks || sel.$from.marks() : state.doc.nodeAt(from)!.marks;
+      tr.replaceWith(from, to, schema.text(t, marks));
+      end = from + t.length;
+    }
+    view().dispatch(tr.addMark(from, end, C.linkMark(r.href, link?.tooltip ?? null)));
   }
   view().focus();
 }
@@ -837,6 +943,11 @@ async function enterPrintLayout(): Promise<() => void> {
   };
 }
 
+async function openLink(href: string) {
+  const problem = await F.followLink(href, app.path);
+  if (problem) app.status?.flash(problem);
+}
+
 async function print() {
   let restore = () => {};
   await printDocument(async () => { restore = await enterPrintLayout(); }, () => restore());
@@ -871,78 +982,60 @@ async function exportPdf(to?: string) {
 // Markdown source view (raw text editing of .md files)
 
 let sourceEl: HTMLTextAreaElement | null = null;
-let sourceMediaMap = new Map<string, { bytes: Uint8Array; ext: string; src: string }>();
+interface SourceImage { bytes: Uint8Array | null; ext: string; src: string; w: number; h: number; }
+/** The pictures of the document by the reference its source text uses. */
+let sourceImages = new Map<string, SourceImage>();
 
 function sourceTextarea(): HTMLTextAreaElement {
   if (!sourceEl) {
     sourceEl = document.getElementById("source") as HTMLTextAreaElement;
     sourceEl.addEventListener("input", () => setDirty(true));
     sourceEl.addEventListener("keydown", (e) => {
+      const ta = sourceEl!, s = ta.selectionStart, en = ta.selectionEnd;
+      const lineStart = s ? ta.value.lastIndexOf("\n", s - 1) + 1 : 0;
       if (e.key === "Tab" && !e.ctrlKey && !e.altKey) {
         e.preventDefault();
-        const s = sourceEl!.selectionStart, en = sourceEl!.selectionEnd;
-        if (e.shiftKey) {
-          // outdent current line
-          const lineStart = sourceEl!.value.lastIndexOf("\n", s - 1) + 1;
-          const line = sourceEl!.value.slice(lineStart, en);
-          const m = /^( {1,2}|\t)/.exec(line);
-          if (m) { sourceEl!.setRangeText("", lineStart, lineStart + m[0].length, "end"); sourceEl!.setSelectionRange(Math.max(lineStart, s - m[0].length), Math.max(lineStart, en - m[0].length)); }
-        } else sourceEl!.setRangeText("  ", s, en, "end");
-        setDirty(true);
+        const lines = ta.value.slice(lineStart, en), several = ta.value.slice(s, en).includes("\n");
+        if (!e.shiftKey && !several) { textareaInsert(ta, s, en, "  "); return; }
+        // Every selected line moves; a line the selection only touches the start of does not.
+        const moved = lines.split("\n").map((l, i, all) => (i && i === all.length - 1 && !l ? l : e.shiftKey ? l.replace(/^( {1,2}|\t)/, "") : l && "  " + l)).join("\n");
+        if (moved === lines) return;
+        const first = moved.split("\n", 1)[0].length - lines.split("\n", 1)[0].length;
+        textareaInsert(ta, lineStart, en, moved);
+        ta.setSelectionRange(several ? lineStart : Math.max(lineStart, s + first), Math.max(lineStart, en + moved.length - lines.length));
       } else if (e.key === "Enter" && !e.shiftKey && !e.ctrlKey) {
         // continue list markers
-        const s = sourceEl!.selectionStart;
-        const lineStart = sourceEl!.value.lastIndexOf("\n", s - 1) + 1;
-        const line = sourceEl!.value.slice(lineStart, s);
-        const m = /^(\s*)([-*+]|\d+\.)\s+(.*)$/.exec(line);
-        if (m) {
-          e.preventDefault();
-          if (!m[3].trim()) { sourceEl!.setRangeText("", lineStart, s, "end"); }
-          else {
-            const marker = /^\d+\.$/.test(m[2]) ? `${parseInt(m[2], 10) + 1}.` : m[2];
-            sourceEl!.setRangeText(`\n${m[1]}${marker} `, s, sourceEl!.selectionEnd, "end");
-          }
-          setDirty(true);
-        }
+        const m = /^(\s*)([-*+]|\d+\.)\s+(.*)$/.exec(ta.value.slice(lineStart, s));
+        if (!m) return;
+        e.preventDefault();
+        if (!m[3].trim()) { textareaInsert(ta, lineStart, en, ""); return; }
+        const marker = /^\d+\.$/.test(m[2]) ? `${parseInt(m[2], 10) + 1}.` : m[2];
+        textareaInsert(ta, s, en, `\n${m[1]}${marker} `);
       }
     });
   }
   return sourceEl;
 }
 
-/** Serialize the live document to Markdown for the source editor, remembering image bytes by name. */
+/** The document as text for the source editor. */
 function docToSource(): string {
-  sourceMediaMap = new Map();
-  let n = 0;
-  const res = docToMarkdown(view().state.doc, (node) => {
-    const a = node.attrs;
-    const mb = mediaBytes(a);
-    if (!mb) return null;
-    n++;
-    const name = a.name && /\.(png|jpe?g|gif|svg|webp)$/i.test(a.name) ? a.name : `image${n}.${mb.ext}`;
-    sourceMediaMap.set(name, { bytes: mb.bytes, ext: mb.ext, src: a.src });
-    return { name, bytes: mb.bytes };
+  sourceImages = new Map();
+  const doc = view().state.doc;
+  if (isTxt()) {
+    let line = 0;
+    sourceBlockLines = [];
+    doc.forEach((n) => { sourceBlockLines.push(line); line += sliceText(doc.type.create(null, n).slice(0, n.nodeSize)).split("\n").length; });
+    return lastSourceText = plainText();
+  }
+  const base = F.basename(app.path || "Document").replace(/\.[^.]+$/, "");
+  doc.descendants((n) => {
+    if (n.type !== schema.nodes.image) return;
+    const a = n.attrs, mb = mediaBytes(a), ref = imageRef(a, base) ?? a.src;
+    if (!/^blob:/.test(ref) && a.origW > 0) sourceImages.set(ref, { bytes: mb?.bytes || null, ext: mb?.ext || a.ext, src: a.src, w: a.origW, h: a.origH });
   });
+  const res = docToMarkdown(doc, (n) => { const ref = imageRef(n.attrs, base); return ref ? { name: ref } : null; }, mdSource());
   sourceBlockLines = res.blockLines;
-  lastSourceText = res.markdown;
-  return res.markdown;
-}
-
-/** Parse Markdown from the source editor back into the document, restoring known images. */
-function sourceToDoc(text: string): PMNode {
-  const doc = markdownToDoc(text);
-  const media = sourceMediaMap;
-  if (!media.size) return doc;
-  const json = doc.toJSON();
-  const fix = (node: any) => {
-    if (node.type === "image" && node.attrs && media.has(node.attrs.src)) {
-      const m = media.get(node.attrs.src)!;
-      node.attrs = { ...node.attrs, src: m.src, media: { bytes: m.bytes, ext: m.ext }, ext: m.ext };
-    }
-    if (node.content) node.content.forEach(fix);
-  };
-  fix(json);
-  return schema.nodeFromJSON(json);
+  return lastSourceText = res.markdown;
 }
 
 let sourceBlockLines: number[] = [];
@@ -972,18 +1065,24 @@ function enterSourceView() {
 
 function leaveSourceView() {
   if (!app.source) return;
+  if (findVisible) hideFind();
   const ta = sourceTextarea();
-  const wasDirty = app.dirty;
   // Caret line -> block index so the rendered view opens at the same place.
   const caretLine = ta.value.slice(0, ta.selectionStart).split("\n").length - 1;
   let blockIndex = 0;
   for (let i = 0; i < sourceBlockLines.length; i++) if (sourceBlockLines[i] <= caretLine) blockIndex = i;
   app.loading = true;
+  // Text that was only looked at leaves the document, its undo steps and its pictures as they are.
+  const changed = ta.value !== lastSourceText;
   try {
-    const doc = sourceToDoc(ta.value);
     const v = view();
-    // Replace the content in one undoable step (keeps history and plugin state).
-    const tr = v.state.tr.replaceWith(0, v.state.doc.content.size, doc.content);
+    const tr = v.state.tr;
+    if (changed) {
+      const { doc, source } = isTxt() ? { doc: textToDoc(ta.value), source: null } : parseMarkdown(ta.value);
+      if (source) app.md = [source, ...app.md].slice(0, 5);
+      // Replace the content in one undoable step (keeps history and plugin state).
+      tr.replaceWith(0, v.state.doc.content.size, doc.content);
+    }
     let pos = 1;
     if (blockIndex < tr.doc.childCount) { pos = 0; for (let i = 0; i < blockIndex; i++) pos += tr.doc.child(i).nodeSize; pos += 1; }
     tr.setSelection(TextSelection.near(tr.doc.resolve(Math.min(pos, tr.doc.content.size))));
@@ -992,7 +1091,10 @@ function leaveSourceView() {
   app.source = false;
   $("workspace").classList.remove("source");
   $("toolbar").classList.remove("disabled");
-  setDirty(wasDirty || ta.value !== lastSourceText);
+  if (changed && !isTxt()) {
+    fillImages(new Map(sourceImages));
+    loadImages(F.dirname(app.path || ""));   // pictures added in the text
+  }
   view().focus();
   updateStatus();
 }
@@ -1007,27 +1109,67 @@ function toggleSourceView() {
   enterSourceView();
 }
 
-/** Load images referenced by relative paths in a Markdown file. */
-async function resolveRelativeImages(baseDir: string) {
-  const v = view();
-  const targets: { pos: number; node: PMNode }[] = [];
-  v.state.doc.descendants((node, pos) => { if (node.type === schema.nodes.image && node.attrs.src && !/^(https?:|data:|blob:)/i.test(node.attrs.src)) targets.push({ pos, node }); return true; });
-  if (!targets.length) return;
-  const tr = v.state.tr;
-  for (const t of targets) {
-    const rel = decodeURIComponent(t.node.attrs.src).replace(/\//g, baseDir.includes("\\") ? "\\" : "/");
-    const path = /^([a-z]:)?[\\/]/i.test(rel) ? rel : F.joinPath(baseDir, rel);
+/** Size of a picture on the page: one that is higher than the text area would be cut up when printed. */
+function pictureSize(w: number, h: number): { w: number; h: number } {
+  const s = view().state.doc.attrs.sect as SectProps, line = 40;
+  const f = Math.min(1, twipsToPx(s.pgW - s.marL - s.marR) / w, Math.max(100, twipsToPx(s.pgH - s.marT - s.marB) - line) / h);
+  return { w: w * f, h: h * f };
+}
+/** A picture of a Markdown file that still has to be loaded (origW holds the real width once it is). */
+const isUnloaded = (n: PMNode): boolean => n.type === schema.nodes.image && !n.attrs.rId && !n.attrs.raw && !!n.attrs.src && !/^blob:/i.test(n.attrs.src) && !(n.attrs.origW > 0);
+
+/** Put loaded pictures in the document, by the reference they have there. */
+function fillImages(got: Map<string, SourceImage>) {
+  const v = view(), before = v.state.doc, tr = v.state.tr;
+  before.descendants((n, pos) => {
+    const a = n.attrs, g = isUnloaded(n) ? got.get(a.src) : null;
+    if (!g) return;
+    // The file can give the width, the height, both or none (0: given).
+    const w = a.origW === 0 ? a.w : a.origH === 0 ? (g.w * a.h) / g.h : g.w, h = a.origH === 0 ? a.h : a.origW === 0 ? (g.h * a.w) / g.w : g.h;
+    const media = g.bytes ? { bytes: g.bytes, ext: g.ext, ...(a.src.includes(CARRIED) ? {} : { ref: a.media?.ref ?? a.src }) } : null;
+    tr.setNodeMarkup(pos, undefined, { ...a, src: g.src, media, ext: g.ext, w: Math.round(w), h: Math.round(h), origW: Math.round(g.w), origH: Math.round(g.h) });
+  });
+  if (!tr.docChanged) return;
+  const was = app.loading;
+  app.loading = true;   // not an edit
+  v.dispatch(tr.setMeta("addToHistory", false));
+  app.loading = was;
+  for (const s of app.md) carrySource(s, before, v.state.doc);
+}
+
+/** Load the pictures a Markdown document refers to. What cannot be read keeps its reference. */
+async function loadImages(baseDir: string) {
+  const loaded = app.loaded, local: string[] = [], remote: string[] = [];
+  view().state.doc.descendants((n) => { if (isUnloaded(n)) (/^https?:/i.test(n.attrs.src) ? remote : local).push(n.attrs.src); });
+  const load = async (src: string): Promise<[string, SourceImage] | null> => {
     try {
-      const bytes = await F.readFile(path);
-      const ext = F.extname(path) || "png";
-      const mime = ext === "svg" ? "image/svg+xml" : "image/" + ext.replace("jpg", "jpeg");
-      const url = URL.createObjectURL(new Blob([bytes as BlobPart], { type: mime }));
-      let w = t.node.attrs.w, h = t.node.attrs.h;
-      try { const s = await imageSize(url); const sect = v.state.doc.attrs.sect as SectProps; const maxW = twipsToPx(sect.pgW - sect.marL - sect.marR); w = s.w; h = s.h; if (w > maxW) { h = h * (maxW / w); w = maxW; } } catch { /* keep */ }
-      tr.setNodeMarkup(t.pos, undefined, { ...t.node.attrs, src: url, media: { bytes, ext }, ext, w: Math.round(w), h: Math.round(h), name: F.basename(path), origW: Math.round(w), origH: Math.round(h) });
-    } catch { /* leave the broken reference visible */ }
-  }
-  if (tr.docChanged) { app.loading = true; v.dispatch(tr.setMeta("addToHistory", false)); app.loading = false; setDirty(false); }
+      let bytes: Uint8Array | null = null, ext = "", url = src;
+      const data = /^data:image\/([a-z0-9+.-]+)[^,]*;base64,(.*)$/is.exec(src);
+      if (data) { ext = data[1].toLowerCase().replace("svg+xml", "svg"); bytes = Uint8Array.from(atob(data[2]), (c) => c.charCodeAt(0)); }
+      else if (!/^https?:/i.test(src)) {
+        const at = (rel: string) => { rel = rel.replace(/^file:\/\/\/?/i, "").replace(/\//g, baseDir.includes("\\") ? "\\" : "/"); return /^([a-z]:)?[\\/]/i.test(rel) ? rel : F.joinPath(baseDir, rel); };
+        // "100%.png" is written as it is by some, as "100%25.png" by others; "a.png?raw=true" is a.png.
+        for (const rel of [refPath(src), src, refPath(src.replace(/[?#].*$/, ""))]) {
+          try { bytes = await F.readFile(at(rel)); ext = F.extname(rel) || "png"; break; } catch { /* the next spelling */ }
+        }
+        if (!bytes) return null;
+      }
+      if (bytes) {
+        url = URL.createObjectURL(new Blob([bytes as BlobPart], { type: ext === "svg" ? "image/svg+xml" : "image/" + ext.replace("jpg", "jpeg") }));
+        if (!src.includes(CARRIED)) stored.add(bytes);
+      }
+      let { w, h } = await imageSize(url).catch((e) => { if (!bytes) throw e; return { w: 200, h: 150 }; });
+      if (!w || !h) { w = 200; h = 150; }
+      ({ w, h } = pictureSize(w, h));
+      return [src, { bytes, ext, src: url, w, h }];
+    } catch { return null; }
+  };
+  const some = async (srcs: string[]) => {
+    const got = (await Promise.all(Array.from(new Set(srcs), load))).filter((x) => x !== null);
+    if (got.length && app.loaded === loaded) fillImages(new Map(got));   // unless another document was opened meanwhile
+  };
+  if (remote.length) some(remote);   // the network may take its time
+  if (local.length) await some(local);
 }
 
 // ---------------------------------------------------------------------------
@@ -1073,6 +1215,7 @@ const actions: ContextActions = {
   selectAllCmd: () => run(selectAll),
   paragraphDialog: () => { showParagraphDialog(); },
   editLink: () => { insertLink(); },
+  openLink: (href) => { openLink(href); },
   cellShading: () => cellShadingPopup(),
   insertImageFromBytes: (bytes, ext) => { insertImageBytes(bytes, ext); },
   toggleTheme: () => toggleTheme(),
@@ -1081,13 +1224,13 @@ const actions: ContextActions = {
 
 /**
  * Alt+F4 just closes - reliably, with no prompt and no countdown. A recovery copy of the unsaved
- * document is written on the way out (best-effort; the periodic autosave is the real safety net).
+ * document is written on the way out: the window stays until it is on the disk, at most 1.5 s.
  * The window's X, the menu and Ctrl+W still ask, since those are deliberate closes.
  */
 async function requestClose(): Promise<boolean> {
   if (!app.dirty) return true;
   if (!F.isTauri || app.settings.autosave === false || !F.closeWasAltF4()) return confirmDiscard();
-  writeRecoveryCopy().catch((e) => console.warn("close copy failed", e));
+  await copyBeforeClose(writeRecoveryCopy);
   return true;
 }
 
@@ -1333,15 +1476,20 @@ function installGlobalKeys() {
         case "=": case "+": setZoom(app.zoom + 0.1); break;
         case "-": setZoom(app.zoom - 0.1); break;
         case "0": setZoom(1); break;
+        case "g": actions.findNext(); break;
         case "/": shortcutsDialog(app.shortcuts); break;
         default: return;
       }
       e.preventDefault();
     } else if (mod && e.shiftKey && k === "s") { e.preventDefault(); saveAs(); }
+    else if (mod && e.shiftKey && !e.altKey && k === "g") { if (findVisible) findbar.step(-1); else goToPage(); }
+    else if (mod && e.shiftKey && !e.altKey && k === "e") { e.preventDefault(); exportPdf(); }
+    else if (mod && e.shiftKey && !e.altKey && k === "d") toggleTheme();
+    else if (mod && e.altKey && !e.shiftKey && e.code === "KeyM") { e.preventDefault(); toggleSourceView(); }
     else if (k === "f3") { e.preventDefault(); if (findVisible) findbar.step(e.shiftKey ? -1 : 1); else showFind(false); }
     else if (k === "f1") { e.preventDefault(); shortcutsDialog(app.shortcuts); }
     else if (k === "f11") { e.preventDefault(); F.toggleFullscreen(); }
-    else if (k === "escape" && !findVisible) { closeAllPopups(); view().focus(); }
+    else if (k === "escape" && !findVisible && !e.defaultPrevented) { closeAllPopups(); view().focus(); }
   });
   // Ctrl+wheel and touchpad pinch zoom. The listener is passive so plain scrolling never waits for
   // JavaScript (a non-passive wheel listener makes WebKit scroll only after the handler has run,
@@ -1386,6 +1534,9 @@ function installGlobalKeys() {
   view().dom.addEventListener("paste", (e) => {
     const items = e.clipboardData?.items;
     if (!items) return;
+    // Excel, Word and browsers put a picture of the copied text beside the text: that is what was meant only when there is nothing else.
+    const html = e.clipboardData!.getData("text/html");
+    if (html && !isImageHtml(html)) return;
     for (const it of Array.from(items)) {
       if (it.kind === "file" && it.type.startsWith("image/")) {
         const f = it.getAsFile();
@@ -1427,9 +1578,14 @@ async function boot() {
     },
     onPages: (n) => { app.pages = n; updateStatus(); if (!app.shown) revealWindow(); },
     onContextMenu: (v, e) => showContextMenu(v, e, actions, app.shortcuts),
+    openLink,
   });
   app.handle = handle;
   setMathDialog(mathDialog);
+  setImageBytes(mediaBytes);
+  onDialogClosed(() => { if (app.source) sourceTextarea().focus(); else view().focus(); });
+  claimRecovery(() => app.recoveryId);
+  onBeforeUpdate(async () => { if (app.dirty) await writeRecoveryCopy(); });
   // KaTeX loads on first use; formulas painted before that get their real size afterwards.
   onMathReady(() => { if (app.handle) relayout(view()); });
   app.shortcuts = handle.shortcuts;
@@ -1446,13 +1602,7 @@ async function boot() {
   updateStatus();
 
   // Files the OS opens while we run (macOS Finder / Open with) and the native macOS menu.
-  const openPaths = (paths: string[]) => {
-    for (const p of paths) {
-      if (!app.dirty && (!app.path || app.kind === "new")) openPath(p);
-      else F.openInNewWindow(p);
-    }
-  };
-  await F.onBackendEvent("open-files", async () => openPaths(await F.takePendingOpens()));
+  await F.onBackendEvent("open-files", async () => openFiles(await F.takePendingOpens()));
   // Native macOS menu clicks arrive as "menu-action" and are handled in native-menu.ts.
 
   // Which file to open: ?file= (new windows) or CLI args (first window).
@@ -1469,8 +1619,6 @@ async function boot() {
     await buildWelcome(recovered);
     showWelcome();
   }
-  lastDoc = handle.view.state.doc;
-  setDirty(false);
   handle.view.focus();
   setTimeout(revealWindow, 400);
   setInterval(() => { autosaveTick(); }, 60000);
@@ -1480,11 +1628,9 @@ async function boot() {
   F.onCloseRequested(requestClose);
   if (__WEB_BUILD__) F.warnOnClose(() => app.dirty);
   F.onFileDrop((paths) => {
-    for (const p of paths) {
-      const ext = F.extname(p);
-      if (["png", "jpg", "jpeg", "gif", "bmp", "webp", "svg"].includes(ext)) F.readFile(p).then((b) => insertImageBytes(b, ext, F.basename(p)));
-      else openPaths([p]);
-    }
+    const isImage = (p: string) => ["png", "jpg", "jpeg", "gif", "bmp", "webp", "svg"].includes(F.extname(p));
+    for (const p of paths.filter(isImage)) F.readFile(p).then((b) => insertImageBytes(b, F.extname(p), F.basename(p)));
+    openFiles(paths.filter((p) => !isImage(p)));
   }, (over) => $("workspace").classList.toggle("drop-target", over));
 
   // Dev helpers (browser mode): expose the app for inspection.

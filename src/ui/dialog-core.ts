@@ -6,6 +6,9 @@ export interface DialogButton { label: string; primary?: boolean; action?: () =>
 
 let current: HTMLElement | null = null;
 let currentClose: (() => void) | null = null;
+let afterClose: (() => void) | null = null;
+/** Called when a dialog has closed and nothing has the focus: what is typed next should go somewhere. */
+export function onDialogClosed(fn: () => void) { afterClose = fn; }
 
 export function showDialog(title: string, body: HTMLElement, buttons: DialogButton[], opts: { onClose?: () => void; width?: string } = {}): () => void {
   closeAllPopups();
@@ -14,7 +17,7 @@ export function showDialog(title: string, body: HTMLElement, buttons: DialogButt
   const dlg = el("div", { class: "dialog", role: "dialog", "aria-label": title }, el("h2", null, title), el("div", { class: "body" }, body));
   if (opts.width) dlg.style.width = opts.width;
   const btnRow = el("div", { class: "buttons" });
-  const close = () => { if (current !== dlg) return; overlay.classList.remove("show"); overlay.innerHTML = ""; current = null; currentClose = null; document.removeEventListener("keydown", onKey, true); opts.onClose?.(); };
+  const close = () => { if (current !== dlg) return; overlay.classList.remove("show"); overlay.innerHTML = ""; current = null; currentClose = null; document.removeEventListener("keydown", onKey, true); opts.onClose?.(); if (afterClose) setTimeout(() => { if (!current && document.activeElement === document.body) afterClose!(); }, 0); };
   const onKey = (e: KeyboardEvent) => {
     if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(); }
     else if (e.key === "Enter" && !(e.target instanceof HTMLTextAreaElement) && !(e.target instanceof HTMLButtonElement)) {

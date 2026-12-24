@@ -4,6 +4,30 @@ import { isTauri, showMessage } from "./files";
 import { showDialog, closeDialog } from "./ui/dialogs";
 import { el } from "./ui/widgets";
 
+// Installing ends every window of the app without asking, so each of them first puts unsaved work
+// into a recovery copy. The windows reach each other over a channel.
+let keepWork: (() => Promise<void>) | null = null;
+let windows: BroadcastChannel | null = null;
+/** What this window does with unsaved work before the app is replaced. */
+export function onBeforeUpdate(keep: () => Promise<void>) {
+  keepWork = keep;
+  if (typeof BroadcastChannel === "undefined") return;
+  windows = new BroadcastChannel("officemini.update");
+  windows.onmessage = async (e) => { if (e.data === "updating") { try { await keepWork!(); } finally { windows!.postMessage("ready"); } } };
+}
+async function keepAllWork(): Promise<void> {
+  const { getAllWindows } = await import("@tauri-apps/api/window");
+  let others = (await getAllWindows()).length - 1;
+  const ready = new Promise<void>((resolve) => {
+    if (!windows || others <= 0) { resolve(); return; }
+    windows.addEventListener("message", (e) => { if (e.data === "ready" && --others <= 0) resolve(); });
+    windows.postMessage("updating");
+    setTimeout(resolve, 5000);
+  });
+  await keepWork?.();
+  await ready;
+}
+
 let checking = false;
 let lastCheckedAt = 0;
 
@@ -36,7 +60,7 @@ export async function checkForUpdates(interactive: boolean): Promise<void> {
   }
 }
 
-function offerUpdate(update: { version: string; currentVersion: string; body?: string | null; date?: string | null; downloadAndInstall(cb?: (ev: any) => void): Promise<void> }) {
+function offerUpdate(update: { version: string; currentVersion: string; body?: string | null; date?: string | null; download(cb?: (ev: any) => void): Promise<void>; install(): Promise<void> }) {
   const notes = (update.body || "").trim();
   const progress = el("div", { style: { marginTop: "10px", display: "none" } },
     el("div", { style: { height: "6px", background: "var(--ui-border)", borderRadius: "3px", overflow: "hidden" } }, el("div", { class: "bar", style: { height: "100%", width: "0%", background: "var(--ui-accent)", transition: "width .15s" } })),
@@ -44,7 +68,7 @@ function offerUpdate(update: { version: string; currentVersion: string; body?: s
   const body = el("div", null,
     el("p", null, `Version ${update.version} is available (you have ${update.currentVersion}).`),
     notes ? el("pre", { style: { whiteSpace: "pre-wrap", font: "12px var(--ui-font)", maxHeight: "200px", overflow: "auto", background: "var(--ui-input)", padding: "8px", borderRadius: "4px" } }, notes.slice(0, 4000)) : null,
-    el("p", { style: { color: "var(--ui-muted)" } }, "The app will restart after installing. Unsaved changes are kept until you confirm."),
+    el("p", { style: { color: "var(--ui-muted)" } }, "The app will restart after installing. Unsaved documents are kept as recovered copies."),
     progress,
   );
   let installing = false;
@@ -58,11 +82,13 @@ function offerUpdate(update: { version: string; currentVersion: string; body?: s
       let total = 0, got = 0;
       (async () => {
         try {
-          await update.downloadAndInstall((ev: any) => {
+          await update.download((ev: any) => {
             if (ev.event === "Started") { total = ev.data?.contentLength || 0; }
             else if (ev.event === "Progress") { got += ev.data?.chunkLength || 0; if (total) bar.style.width = Math.min(100, Math.round((got / total) * 100)) + "%"; label.textContent = total ? `Downloading… ${Math.round(got / 1024)} / ${Math.round(total / 1024)} KB` : `Downloading… ${Math.round(got / 1024)} KB`; }
             else if (ev.event === "Finished") { bar.style.width = "100%"; label.textContent = "Installing…"; }
           });
+          await keepAllWork();   // the installer closes the app: this is the last moment
+          await update.install();
           label.textContent = "Restarting…";
           const { relaunch } = await import("@tauri-apps/plugin-process");
           await relaunch();

@@ -8,12 +8,12 @@ import { AppActions, Shortcut, keyLabel } from "./keymap";
 import { schema } from "../schema";
 import { undo, redo } from "prosemirror-history";
 import { undoDepth, redoDepth } from "prosemirror-history";
-import { requestPlainPaste, insertPlainText } from "./editor";
-import { openExternal } from "../files";
+import { requestPlainPaste, cancelPlainPaste, insertPlainText, isImageHtml } from "./editor";
 
 export interface ContextActions extends AppActions {
   paragraphDialog(): void;
   editLink(): void;
+  openLink(href: string): void;
   cellShading(): void;
   insertImageFromBytes(bytes: Uint8Array, ext: string): void;
 }
@@ -23,8 +23,9 @@ export async function pasteFromClipboard(view: EditorView, plain: boolean, inser
     if (!plain && navigator.clipboard && (navigator.clipboard as any).read) {
       const items: ClipboardItem[] = await (navigator.clipboard as any).read();
       for (const item of items) {
-        if (item.types.includes("text/html")) {
-          const html = await (await item.getType("text/html")).text();
+        const html = item.types.includes("text/html") ? await (await item.getType("text/html")).text() : "";
+        // A picture copied in a browser: take the picture, not the address it came from.
+        if (html && !(insertImage && item.types.some((t) => t.startsWith("image/")) && isImageHtml(html))) {
           view.focus();
           view.pasteHTML(html);
           return;
@@ -43,7 +44,7 @@ export async function pasteFromClipboard(view: EditorView, plain: boolean, inser
   } catch {
     view.focus();
     if (plain) requestPlainPaste();
-    document.execCommand("paste");
+    if (!document.execCommand("paste")) cancelPlainPaste();
   }
 }
 
@@ -103,7 +104,7 @@ export function showContextMenu(view: EditorView, event: MouseEvent, app: Contex
   );
   if (link) {
     items.push(
-      { label: "Open link", action: () => { const h = link.attrs.href; if (h && !h.startsWith("#")) openExternal(h); } },
+      { label: "Open link", action: () => { const h = link.attrs.href; if (h && !h.startsWith("#")) app.openLink(h); } },
       { label: "Edit link…", key: key("link"), action: () => app.editLink() },
       { label: "Remove link", action: () => run(C.unsetLink) },
       { sep: true },

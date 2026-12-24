@@ -3,7 +3,7 @@
 // processor's start-up cost is unchanged.
 import { cliArgs, extname } from "./files";
 
-const SHEET_EXT = new Set(["xlsx", "xlsm", "xltx", "csv", "tsv"]);
+const SHEET_EXT = new Set(["xlsx", "xlsm", "xltx", "xltm", "csv", "tsv"]);
 
 async function start() {
   // The browser extension hands a document in through the query string; turn it into the

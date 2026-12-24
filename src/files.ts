@@ -67,6 +67,42 @@ export async function readTextFile(path: string): Promise<string> {
   return new TextDecoder("utf-8").decode(bytes);
 }
 
+/** How a text file was written; it is saved the same way. */
+export interface TextFormat { encoding: "utf-8" | "utf-16le" | "utf-16be" | "windows-1254"; bom: boolean; eol: "\n" | "\r\n" | "\r"; }
+export const PLAIN_TEXT: TextFormat = { encoding: "utf-8", bom: false, eol: "\n" };
+
+/** Read a text file; line ends come out as "\n". What is not UTF-8 is taken for Turkish Windows text. */
+export function decodeText(bytes: Uint8Array): { text: string; format: TextFormat } {
+  let encoding: TextFormat["encoding"] = "utf-8", skip = 0, text: string;
+  if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) skip = 3;
+  else if (bytes[0] === 0xff && bytes[1] === 0xfe) { encoding = "utf-16le"; skip = 2; }
+  else if (bytes[0] === 0xfe && bytes[1] === 0xff) { encoding = "utf-16be"; skip = 2; }
+  const body = bytes.subarray(skip);
+  if (encoding !== "utf-8") text = new TextDecoder(encoding).decode(body);
+  else try { text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(body); }
+  catch { encoding = "windows-1254"; text = new TextDecoder(encoding).decode(body); }
+  const crlf = (text.match(/\r\n/g) || []).length, lf = (text.match(/\n/g) || []).length - crlf;
+  const eol = crlf && crlf >= lf ? "\r\n" : !crlf && !lf && text.includes("\r") ? "\r" : "\n";
+  return { text: text.replace(/\r\n?/g, "\n"), format: { encoding, bom: skip > 0, eol } };
+}
+
+export function encodeText(text: string, format: TextFormat): Uint8Array {
+  let { encoding, bom } = format;
+  if (format.eol !== "\n") text = text.replace(/\n/g, format.eol);
+  if (encoding === "windows-1254") {
+    const codes = new Map<string, number>(), all = new TextDecoder(encoding).decode(Uint8Array.from({ length: 256 }, (_x, i) => i));
+    for (let i = 0; i < 256; i++) codes.set(all[i], i);
+    const out = Uint8Array.from(text, (c) => codes.get(c) ?? 0);
+    if (Array.from(text).every((c) => codes.has(c))) return out;
+    encoding = "utf-8"; bom = false;   // something was typed that the old encoding cannot hold
+  }
+  if (encoding === "utf-8") return new TextEncoder().encode((bom ? "\ufeff" : "") + text);
+  if (bom) text = "\ufeff" + text;
+  const out = new Uint8Array(text.length * 2), view = new DataView(out.buffer);
+  for (let i = 0; i < text.length; i++) view.setUint16(i * 2, text.charCodeAt(i), encoding === "utf-16le");
+  return out;
+}
+
 export async function writeFile(path: string, data: Uint8Array): Promise<void> {
   if (isWeb) return web.writeFile(path, data);
   if (isTauri) {
@@ -207,9 +243,15 @@ export async function fileMtime(path: string): Promise<number | null> {
   try { const inv = await invoke(); return await inv("file_mtime", { path }); } catch { return null; }
 }
 
-export async function cliArgs(): Promise<string[]> {
-  if (isTauri) { const inv = await invoke(); return inv("cli_args"); }
-  return [];
+let startFiles: Promise<string[]> | null = null;
+/**
+ * Files this window was started with. Only the first window has any: the others belong to the same
+ * process and would open its files again. boot.ts asks as well as the editor, but the backend hands
+ * out a file it got from the OS only once, so the answer is kept.
+ */
+export function cliArgs(): Promise<string[]> {
+  if (!isTauri) return Promise.resolve([]);
+  return startFiles ??= (async () => ((await appWindow())!.label === "main" ? (await invoke())("cli_args") : []))();
 }
 
 /** Files the OS handed to the running app (macOS Finder); paired with the `open-files` event. */
@@ -240,7 +282,7 @@ export async function exportPdf(path: string, widthMm: number, heightMm: number)
 export async function openInNewWindow(path?: string): Promise<void> {
   // A file handle belongs to the tab that was granted it, so a new tab cannot be handed the
   // path: it opens empty and the document is picked there instead.
-  if (isWeb) { window.open(location.pathname, "_blank"); return; }
+  if (isWeb) { const blank = /^new:(\w+)$/.exec(path || ""); window.open(location.pathname + (blank ? "?new=" + blank[1] : ""), "_blank"); return; }
   if (isTauri) { const inv = await invoke(); await inv("open_window", { path: path || null }); return; }
   window.open(location.pathname + (path ? "?file=" + encodeURIComponent(path) : ""), "_blank");
 }
@@ -249,6 +291,22 @@ export async function openExternal(url: string): Promise<void> {
   if (isTauri) { const inv = await invoke(); await inv("open_external", { url }); return; }
   window.open(url, "_blank", "noopener");
 }
+
+/**
+ * Follow a link found in the document at `base`: web and mail addresses, and documents named by their
+ * place beside it. Other files (programs) are not opened. Returns what to tell the user when nothing opens.
+ */
+export async function followLink(target: string, base: string | null): Promise<string | null> {
+  try {
+    if (/^www\./i.test(target)) target = "https://" + target;
+    if (/^(?!file:)[a-z][a-z\d+.-]+:/i.test(target)) { await openExternal(target); return null; }
+    const file = decodeURIComponent(target.replace(/^file:\/*(?=[a-z]:)/i, "").replace(/^file:\/\//i, "").replace(/#.*$/, ""));
+    const full = /^([a-z]:|[\\/])/i.test(file) ? file : base ? joinPath(dirname(base), file) : "";
+    if (isTauri && full && LINKED.includes(extname(full)) && (await fileExists(full))) { await openInNewWindow(full); return null; }
+    return "Cannot open " + target;
+  } catch (e) { return String((e as Error)?.message || e); }
+}
+const LINKED = ["xlsx", "xlsm", "xltx", "xltm", "csv", "tsv", "txt", "docx", "md", "markdown"];
 
 export interface Settings {
   recent?: string[];
@@ -273,19 +331,39 @@ export async function cssPxPerInch(): Promise<number | null> {
   try { const inv = await invoke(); const v = await inv("css_px_per_inch"); return typeof v === "number" ? v : null; } catch { return null; }
 }
 
+async function readSettings(): Promise<Settings> {
+  const json = isTauri ? await (await invoke())("load_settings") : localStorage.getItem("officemini.settings") || "{}";
+  return JSON.parse(json) || {};
+}
+let known: Record<string, unknown> = {};   // the settings as this window last read or wrote them
+let savingSettings: Promise<void> = Promise.resolve();
+
 export async function loadSettings(): Promise<Settings> {
-  try {
-    if (isTauri) { const inv = await invoke(); return JSON.parse(await inv("load_settings")) || {}; }
-    return JSON.parse(localStorage.getItem("officemini.settings") || "{}");
-  } catch { return {}; }
+  try { const s = await readSettings(); known = JSON.parse(JSON.stringify(s)); return s; } catch { return {}; }
 }
 
-export async function saveSettings(s: Settings): Promise<void> {
-  try {
-    const json = JSON.stringify(s);
-    if (isTauri) { const inv = await invoke(); await inv("save_settings", { json }); return; }
-    localStorage.setItem("officemini.settings", json);
-  } catch { /* ignore */ }
+/** Save what this window changed. The other windows have settings of their own (recent files above all), which must survive. */
+export function saveSettings(s: Settings): Promise<void> {
+  const mine: Record<string, any> = JSON.parse(JSON.stringify(s));
+  return savingSettings = savingSettings.then(async () => {
+    try {
+      let next: Record<string, any>;
+      try { next = await readSettings() as Record<string, any>; } catch { next = { ...known }; }
+      const was = known as Record<string, any>;
+      for (const k of new Set([...Object.keys(was), ...Object.keys(mine)])) {
+        if (JSON.stringify(mine[k]) === JSON.stringify(was[k])) continue;
+        if (k === "recent" && Array.isArray(next.recent)) {
+          const old: string[] = was.recent || [], now: string[] = mine.recent || [];
+          const added = now.filter((p, i) => !old.includes(p) || i === 0 && old[0] !== p), gone = old.filter((p) => !now.includes(p));
+          next.recent = [...added, ...next.recent.filter((p: string) => !added.includes(p) && !gone.includes(p))].slice(0, 12);
+        } else next[k] = mine[k];
+      }
+      known = mine;
+      const json = JSON.stringify(next);
+      if (isTauri) await (await invoke())("save_settings", { json });
+      else localStorage.setItem("officemini.settings", json);
+    } catch { /* ignore */ }
+  });
 }
 
 // ---- Window control ---------------------------------------------------------

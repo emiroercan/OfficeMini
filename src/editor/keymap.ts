@@ -4,11 +4,12 @@ import { keymap } from "prosemirror-keymap";
 import { Command, EditorState, Transaction } from "prosemirror-state";
 import { undo, redo } from "prosemirror-history";
 import { baseKeymap, selectAll, chainCommands, deleteSelection, joinBackward, selectNodeBackward, joinForward, selectNodeForward, exitCode } from "prosemirror-commands";
-import { goToNextCell, deleteTable } from "prosemirror-tables";
+import { goToNextCell, addRowAfter, deleteTable, CellSelection } from "prosemirror-tables";
 import { EditorView } from "prosemirror-view";
 import * as C from "./commands";
 import { schema } from "../schema";
 import { insertMathCmd, editSelectedMath } from "./math";
+import { getFind } from "./find";
 
 export const isMac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
 
@@ -57,21 +58,31 @@ export interface Shortcut {
 const app = (fn: keyof AppActions): Command => (_s, _d, _v) => { void fn; return false; };
 void app;
 
-function tabCommand(actions: AppActions): Command {
+// Both always answer for the key: left to the browser, Tab moves the focus out of the document.
+function tabCommand(): Command {
   return (state, dispatch, view) => {
-    if (C.isInTable(state) && !inListParagraph(state)) return goToNextCell(1)(state, dispatch);
-    if (inListParagraph(state) && atParagraphStart(state)) return C.indentParagraphs(1)(state, dispatch, view);
-    if (C.isInTable(state)) return goToNextCell(1)(state, dispatch);
-    return C.insertTab(state, dispatch, view);
+    const list = inListParagraph(state), { $from, $to } = state.selection;
+    // Several paragraphs selected: Tab indents them, it does not replace them.
+    const several = !$from.sameParent($to) && !(state.selection instanceof CellSelection);
+    if (list && (several || atParagraphStart(state))) C.indentParagraphs(1)(state, dispatch, view);
+    else if (C.isInTable(state)) nextCell(state, dispatch);
+    else if (several) C.indentParagraphs(1)(state, dispatch, view);
+    else C.insertTab(state, dispatch, view);
+    return true;
   };
 }
 function shiftTabCommand(): Command {
   return (state, dispatch, view) => {
-    if (inListParagraph(state)) return C.indentParagraphs(-1)(state, dispatch, view);
-    if (C.isInTable(state)) return goToNextCell(-1)(state, dispatch);
-    return C.indentParagraphs(-1)(state, dispatch, view);
+    if (!inListParagraph(state) && C.isInTable(state)) goToNextCell(-1)(state, dispatch);
+    else C.indentParagraphs(-1)(state, dispatch, view);
+    return true;
   };
 }
+/** The next cell; from the last one, the first cell of a new row (Word). */
+const nextCell: Command = (state, dispatch) => goToNextCell(1)(state, dispatch) || addRowAfter(state, dispatch && ((tr) => {
+  goToNextCell(1)(EditorState.create({ doc: tr.doc, selection: tr.selection }), (t) => { tr.setSelection(t.selection); });
+  dispatch(tr.scrollIntoView());
+}));
 function inListParagraph(state: EditorState): boolean {
   const p = C.selectionParagraph(state);
   return !!p && !!C.selectionParaProps(state).eff.numId;
@@ -102,7 +113,7 @@ export function shortcuts(actions: AppActions): Shortcut[] {
     { id: "find", keys: ["Mod-f"], label: "Find", group: "Find", command: A("find") },
     { id: "replace", keys: ["Mod-h"], label: "Find and replace", group: "Find", command: A("replace") },
     { id: "findnext", keys: ["F3", "Mod-g"], label: "Find next", group: "Find", command: A("findNext") },
-    { id: "findprev", keys: ["Shift-F3", "Mod-Shift-g"], label: "Find previous", group: "Find", command: A("findPrev") },
+    { id: "findprev", keys: ["Shift-F3"], label: "Find previous", group: "Find", command: A("findPrev") },
     { id: "escape", keys: ["Escape"], label: "Close find bar / deselect", group: "Find", command: () => actions.closeFind(), hidden: true },
     // Format
     { id: "bold", keys: ["Mod-b"], label: "Bold", group: "Format", command: C.toggleBold },
@@ -153,16 +164,17 @@ export function shortcuts(actions: AppActions): Shortcut[] {
     { id: "theme", keys: ["Mod-Shift-d"], label: "Dark mode on/off", group: "View", command: A("toggleTheme") },
     { id: "source", keys: ["Mod-Alt-m"], label: "Markdown source / rendered view", group: "View", command: A("toggleSource") },
     { id: "help", keys: ["Mod-/", "F1"], label: "Keyboard shortcuts", group: "View", command: A("showShortcuts") },
-    { id: "goto", keys: ["Mod-Shift-g"], label: "Go to page…", group: "Navigation", command: A("goToPage"), hidden: true },
+    { id: "goto", keys: ["Mod-Shift-g"], label: "Go to page…", group: "Navigation", hidden: true,
+      command: (state) => { if (getFind(state)?.active) actions.findPrev(); else actions.goToPage(); return true; } },
     // Table
-    { id: "nextcell", keys: ["Tab"], label: "Next cell / indent list / insert tab", group: "Table", command: tabCommand(actions) },
+    { id: "nextcell", keys: ["Tab"], label: "Next cell / indent list / insert tab", group: "Table", command: tabCommand() },
     { id: "prevcell", keys: ["Shift-Tab"], label: "Previous cell / outdent list", group: "Table", command: shiftTabCommand() },
     // Editing keys
     { id: "enter", keys: ["Enter"], label: "New paragraph", group: "Edit", command: chainCommands(editSelectedMath, C.splitParagraph), hidden: true },
     { id: "backspace", keys: ["Backspace", "Mod-Backspace"], label: "Backspace", group: "Edit", hidden: true,
-      command: chainCommands(C.backspaceListStart, deleteSelection, joinBackward, selectNodeBackward) },
+      command: chainCommands(C.backspaceListStart, deleteSelection, C.keepSection(-1, joinBackward), selectNodeBackward) },
     { id: "delete", keys: ["Delete", "Mod-Delete"], label: "Delete", group: "Edit", hidden: true,
-      command: chainCommands(deleteSelection, joinForward, selectNodeForward) },
+      command: chainCommands(deleteSelection, C.keepSection(1, joinForward), selectNodeForward) },
     { id: "exitcode", keys: ["Mod-Shift-Enter"], label: "Exit block", group: "Edit", hidden: true, command: exitCode },
   ];
 }
