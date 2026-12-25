@@ -2,13 +2,14 @@
 // table with the cell styles, frozen rows become a repeating <thead>, and the
 // page is scaled to fit the paper width when asked. Otherwise columns that do not
 // fit go on further pages, as browsers do not continue a page sideways.
-import { Sheet, Range, key, colWidthChars, colHidden, charsToPx, rowHeightPx, mergeAt, inRange } from "./model";
+import { Workbook, Sheet, Range, key, colWidthChars, colHidden, charsToPx, rowHeightPx, mergeAt, inRange } from "./model";
 import { StyleResolver } from "./render-style";
 import { fontFamilyCss } from "./render-style";
 import { emptyStyle } from "./edit";
 import { el } from "../ui/widgets";
 import { showDialog } from "../ui/dialog-core";
 import { setDarkMode, isDarkMode } from "../docx/props";
+import { Shape, Corner, Box, shapesOf, paintShape, cellPicture, pictureOf } from "./drawings";
 
 export interface PrintOptions { range: "sheet" | "selection"; orientation: "portrait" | "landscape"; fit: boolean; gridlines: boolean; headers: boolean; paper: "A4" | "Letter"; repeatHeader: boolean; }
 
@@ -40,13 +41,18 @@ function esc(s: string) { return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").
 /** For a style attribute: font names are quoted, and a bare quote would end the attribute there. */
 function escAttr(s: string) { return s.replace(/&/g, "&amp;").replace(/"/g, "&quot;"); }
 
-export function printSheet(sheet: Sheet, styles: StyleResolver, range: Range | null, o: PrintOptions, date1904: boolean): Promise<void> {
+export async function printSheet(sheet: Sheet, styles: StyleResolver, range: Range | null, o: PrintOptions, date1904: boolean): Promise<void> {
+  const wb = styles.wb, shapes = shapesOf(wb, sheet);
+  await picturesReady(wb, sheet, shapes);
   const wasDark = isDarkMode();
   if (wasDark) { setDarkMode(false); styles.invalidate(); }
-  const rg: Range = range || { r1: 0, c1: 0, r2: Math.max(sheet.maxRow, 0), c2: Math.max(sheet.maxCol, 0) };
+  const rg: Range = range ? { ...range } : { r1: 0, c1: 0, r2: Math.max(sheet.maxRow, 0), c2: Math.max(sheet.maxCol, 0) };
+  // Where the pictures are, in px from the corner of the sheet; a whole sheet is printed as far as they reach.
+  const xs = edges((c) => wideOf(sheet, c)), ys = edges((r) => rowHeightPx(sheet, r)), over = shapes.map((s) => ({ s, b: boxOn(s, xs, ys) })).filter((x) => x.b.w > 0 || x.b.h > 0);
+  if (!range) for (const { b } of over) { rg.r2 = Math.max(rg.r2, ys.at(b.y + b.h - 1)); rg.c2 = Math.max(rg.c2, xs.at(b.x + b.w - 1)); }
   const all: number[] = [];
   for (let c = rg.c1; c <= rg.c2; c++) if (!colHidden(sheet, c)) all.push(c);
-  const wide = (c: number) => (colHidden(sheet, c) ? 0 : charsToPx(colWidthChars(sheet, c)));
+  const wide = (c: number) => wideOf(sheet, c);
   const widthOf = (cs: number[]) => cs.reduce((a, c) => a + wide(c), 0) + (o.headers ? 40 : 0);
   const totalW = widthOf(all);
   const paperW = (o.paper === "A4" ? 210 : 215.9) - 20, paperH = (o.paper === "A4" ? 297 : 279.4) - 20; // mm minus margins
@@ -69,6 +75,15 @@ export function printSheet(sheet: Sheet, styles: StyleResolver, range: Range | n
   };
 
   const tableHtml = (cols: number[]): string => {
+    // Each picture hangs in the first printed cell it touches.
+    const hung = new Map<number, string>();
+    for (const { s, b } of over) {
+      let r = rg.r1; while (r <= rg.r2 && (ys.to(r) <= b.y || rowHeightPx(sheet, r) === 0)) r++;
+      const c = cols.find((cc) => xs.to(cc) > b.x);
+      if (r > rg.r2 || c === undefined || ys.from(r) >= b.y + b.h || xs.from(c) >= b.x + b.w) continue;
+      const m = mergeAt(sheet, r, c), ar = m ? Math.max(m.r1, rg.r1) : r, ac = m ? cols.find((cc) => cc >= m.c1) ?? c : c, k = key(ar, ac);
+      hung.set(k, (hung.get(k) || "") + shapeHtml(wb, s, { x: b.x - xs.from(ac), y: b.y - ys.from(ar), w: b.w, h: b.h }));
+    }
     const skip = new Set<number>(), tableW = widthOf(cols), first = cols[0], last = cols[cols.length - 1];
     const cellHtml = (r: number, c: number): string => {
       const k = key(r, c);
@@ -132,6 +147,10 @@ export function printSheet(sheet: Sheet, styles: StyleResolver, range: Range | n
         const b = own.borders[side];
         if (b) st.push(`border-${side}:${b.style === "double" ? "3px double" : b.style === "thick" ? "2.5px solid" : /medium/.test(b.style) ? "1.5px " + (/dash/i.test(b.style) ? "dashed" : "solid") : /dash/i.test(b.style) ? "1px dashed" : b.style === "dotted" || b.style === "hair" ? "1px dotted" : "1px solid"} ${b.color}`);
       }
+      const inCell = cell?.vm ? cellPicture(wb, cell) : null, l = inCell ? pictureOf(wb, inCell, () => {}) : null;
+      if (l) text = `<img src="${l.url}" style="display:block;margin:auto;max-width:${width - 6}px;max-height:${rowHeightPx(sheet, r) - 2}px">`;
+      const objects = hung.get(k);
+      if (objects) { st.push("position:relative"); text = objects + text; }
       return `<td${span} style="${escAttr(st.join(";"))}">${text}</td>`;
     };
     const rowHtml = (r: number) => {
@@ -195,6 +214,38 @@ export function printSheet(sheet: Sheet, styles: StyleResolver, range: Range | n
     requestAnimationFrame(() => requestAnimationFrame(() => { try { window.print(); } catch { done(); } setTimeout(done, 10 * 60 * 1000); }));
   });
   void date1904; void inRange;
+}
+
+const wideOf = (sheet: Sheet, c: number) => (colHidden(sheet, c) ? 0 : charsToPx(colWidthChars(sheet, c)));
+/** Running totals of widths or heights, worked out as far as they are asked for. */
+function edges(size: (i: number) => number) {
+  const sum = [0], from = (i: number) => { while (sum.length <= i) sum.push(sum[sum.length - 1] + size(sum.length - 1)); return sum[i]; };
+  return { from, to: (i: number) => from(i + 1), size, at(v: number) { let i = 0; while (i < 20000 && from(i + 1) <= v) i++; return i; } };
+}
+type Edges = ReturnType<typeof edges>;
+function boxOn(s: Shape, xs: Edges, ys: Edges): Box {
+  const { from, to, pos, size } = s.anchor, at = (k: Corner) => ({ x: xs.from(k.c) + Math.min(k.dx, xs.size(k.c)), y: ys.from(k.r) + Math.min(k.dy, ys.size(k.r)) }), a = from ? at(from) : { x: pos?.x || 0, y: pos?.y || 0 };
+  if (to) { const b = at(to); return { ...a, w: Math.max(0, b.x - a.x), h: Math.max(0, b.y - a.y) }; }
+  return { ...a, w: size?.w || 0, h: size?.h || 0 };
+}
+/** Pictures have to be loaded before the page goes to the printer; one that takes too long is left out. */
+async function picturesReady(wb: Workbook, sheet: Sheet, shapes: Shape[]) {
+  const parts = new Set<string>();
+  for (const s of shapes) { if (s.media) parts.add(s.media); for (const a of s.art) if (a.src) parts.add(a.src); }
+  for (const c of sheet.cells.values()) if (c.vm) { const p = cellPicture(wb, c); if (p) parts.add(p); }
+  const all = Array.from(parts, (p) => { const l = pictureOf(wb, p, () => {}); return l && !l.ok ? l.img.decode().catch(() => {}) : null; });
+  if (all.length) await Promise.race([Promise.all(all), new Promise((r) => setTimeout(r, 10000))]);
+}
+/** A picture as it is; a shape as it is drawn on the screen, in twice the resolution of the page. */
+function shapeHtml(wb: Workbook, s: Shape, b: Box): string {
+  const style = `position:absolute;left:${b.x}px;top:${b.y}px;width:${b.w}px;height:${b.h}px;max-width:none;`;
+  const l = s.kind === "picture" && s.media ? pictureOf(wb, s.media, () => {}) : null;
+  if (l?.ok && !s.crop && !s.round) return `<img src="${l.url}" style="${style}${s.rot || s.flipH || s.flipV ? `transform:rotate(${s.rot}deg) scale(${s.flipH ? -1 : 1},${s.flipV ? -1 : 1});` : ""}">`;
+  const k = Math.min(3, 4000 / Math.max(b.w, b.h, 1)), m = s.rot ? Math.ceil(Math.hypot(b.w, b.h) / 2) : 4, c = document.createElement("canvas"), W = b.w + 2 * m, H = b.h + 2 * m;
+  c.width = Math.ceil(W * k); c.height = Math.ceil(H * k);
+  const g = c.getContext("2d"); if (!g) return "";
+  g.scale(k, k); paintShape(g, wb, s, { x: m, y: m, w: b.w, h: b.h }, 1, k, () => {});
+  return `<img src="${c.toDataURL("image/png")}" style="position:absolute;left:${b.x - m}px;top:${b.y - m}px;width:${W}px;height:${H}px;max-width:none;">`;
 }
 
 function colLetter(c: number): string { let s = ""; c += 1; while (c > 0) { const m = (c - 1) % 26; s = String.fromCharCode(65 + m) + s; c = Math.floor((c - 1) / 26); } return s; }

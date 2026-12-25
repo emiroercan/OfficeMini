@@ -17,6 +17,8 @@ export interface Cell {
   arr?: string;             // array formula range (preserved, not evaluated)
   rich?: string;            // raw <is>/<si> rich-text XML when the string had formatting runs (written only while it still says what `v` says)
   rawF?: string;            // <f> element we do not model (what-if data tables), written back as it was
+  vm?: number;              // entry in the value metadata: what the value stands for, such as a picture in the cell
+  cm?: number;              // entry in the cell metadata: the formula fills as many cells as it needs
   /** CSV: the field as the file had it. Written back while the value and format are still these, so an untouched cell never changes. */
   csv?: { v: Value; s: number; text: string };
 }

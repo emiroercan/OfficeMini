@@ -9,6 +9,7 @@ import { setLocale } from "../src/sheets/numfmt";
 import { Engine } from "../src/sheets/formula/engine";
 import { key } from "../src/sheets/model";
 import { fml, put, val } from "./util";
+import { addPicture, cellPicture, drawingPart, placeShape, removeShape, shapesOf } from "../src/sheets/drawings";
 
 const SS = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"';
 const RT = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
@@ -233,4 +234,51 @@ test("an unfinished formula is saved as text, not as a formula Excel would call 
   const { wb: back } = save(wb);
   expect(Array.from({ length: 9 }, (_, i) => fml(back.sheets[0], "A" + (i + 1)) === undefined)).toEqual([true, true, false, false, false, false, false, false, true]);
   expect(val(back.sheets[0], "A1")).toBe("=SUM(1");
+});
+
+describe("pictures", () => {
+  const PNG = Uint8Array.from([137, 80, 78, 71, 1, 2, 3]), at = (c: number, r: number, w = 100, h = 50) => ({ from: { c, dx: 5, r, dy: 6 }, to: { c: c + 1, dx: 7, r: r + 2, dy: 8 }, w, h, x: c * 64, y: r * 20 });
+  const RD = 'xmlns="http://schemas.microsoft.com/office/spreadsheetml/2017/richdata"';
+  test("one that stands in a cell is shown and stays when the sheet is changed", () => {
+    const wb = loadXlsx(make({ sheets: [{ name: "S", xml: `<sheetData><row r="1">${cell("A1", "<v>#VALUE!</v>", ' t="e" vm="1"')}${cell("B1", "<v>1</v>")}</row></sheetData>` }], extra: {
+      "xl/metadata.xml": `<metadata xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:xlrd="http://schemas.microsoft.com/office/spreadsheetml/2017/richdata"><metadataTypes count="1"><metadataType name="XLRICHVALUE"/></metadataTypes><futureMetadata name="XLRICHVALUE" count="1"><bk><extLst><ext uri="x"><xlrd:rvb i="0"/></ext></extLst></bk></futureMetadata><valueMetadata count="1"><bk><rc t="1" v="0"/></bk></valueMetadata></metadata>`,
+      "xl/richData/rdrichvalue.xml": `<rvData ${RD} count="1"><rv s="0"><v>0</v><v>5</v></rv></rvData>`,
+      "xl/richData/rdrichvaluestructure.xml": `<rvStructures ${RD} count="1"><s t="_localImage"><k n="_rvRel:LocalImageIdentifier" t="i"/><k n="CalcOrigin" t="i"/></s></rvStructures>`,
+      "xl/richData/richValueRel.xml": `<richValueRels xmlns="http://schemas.microsoft.com/office/spreadsheetml/2022/richvaluerel" xmlns:r="${RT}"><rel r:id="rId1"/></richValueRels>`,
+      "xl/richData/_rels/richValueRel.xml.rels": `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${RT}/image" Target="../media/image1.png"/></Relationships>`,
+      "xl/media/image1.png": "png",
+    } }), null), s = wb.sheets[0];
+    expect(cellPicture(wb, s.cells.get(key(0, 0)))).toBe("xl/media/image1.png");
+    put(s, "B1", 2); s.dirty = true;
+    expect(save(wb).pkg.text("xl/worksheets/sheet1.xml")).toContain('<c r="A1" vm="1" t="e"><v>#VALUE!</v></c>');
+    put(s, "A1", "text"); s.dirty = true;
+    expect(save(wb).pkg.text("xl/worksheets/sheet1.xml")).not.toContain("vm=");
+  });
+  test("put on a new workbook, moved, removed, and taken back step by step", () => {
+    const wb = blankWorkbook(), s = wb.sheets[0], show = () => shapesOf(wb, s).map((x) => `${x.anchor.from!.c},${x.anchor.from!.r}`).join(" ");
+    const steps = [addPicture(wb, s, PNG, "png", at(1, 2)), addPicture(wb, s, PNG, "png", at(3, 4)), placeShape(wb, s, 0, at(5, 6, 200, 100)), removeShape(wb, s, 1)];
+    expect(show()).toBe("5,6");
+    const { pkg, wb: again } = save(wb), sheet = again.sheets[0];
+    expect(shapesOf(again, sheet)[0]).toMatchObject({ kind: "picture", media: "xl/media/image1.png", anchor: { from: { c: 5, dx: 5, r: 6, dy: 6 }, size: { w: 200, h: 100 } } });
+    expect(pkg.text("[Content_Types].xml")).toMatch(/Extension="png"[\s\S]*PartName="\/xl\/drawings\/drawing1.xml"/);
+    expect(pkg.text(sheet.part)).toMatch(/<drawing [^>]*r:id="rId1"\/>/);
+    for (const e of [...steps].reverse()) e.undo();
+    expect(show()).toBe(""); expect(wb.pkg.has("xl/media/image1.png")).toBe(false);
+    for (const e of steps) e.redo();
+    expect(show()).toBe("5,6"); expect(wb.pkg.has("xl/media/image1.png")).toBe(true);
+  });
+  test("an undo that goes back before the first picture does not lose the pictures put in again", () => {
+    const wb = blankWorkbook(), s = wb.sheets[0], row = structuralEntry(wb, 0, "Insert", () => insertDelete(wb, 0, "row", 0, 1), true), pic = addPicture(wb, s, PNG, "png", at(1, 2));
+    pic.undo(); row.undo(); row.redo(); pic.redo();
+    const { wb: again } = save(wb);
+    expect(shapesOf(again, again.sheets[0]).length).toBe(1);
+  });
+  test("a copy of the sheet has pictures of its own, which go with it", () => {
+    const wb = blankWorkbook(), s = wb.sheets[0]; addPicture(wb, s, PNG, "png", at(1, 2));
+    const copy = duplicateSheet(wb, 0, "Copy"); removeShape(wb, s, 0);
+    expect([shapesOf(wb, s).length, shapesOf(wb, copy).length]).toEqual([0, 1]);
+    const { pkg, wb: again } = save(wb);
+    expect(again.sheets.map((x) => shapesOf(again, x).map((y) => y.media))).toEqual([[], ["xl/media/image1.png"]]);
+    expect(pkg.has("xl/media/image1.png")).toBe(true); expect(drawingPart(again, again.sheets[0])).not.toBe(drawingPart(again, again.sheets[1]));
+  });
 });

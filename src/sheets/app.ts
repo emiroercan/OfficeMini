@@ -22,6 +22,8 @@ import { CellEditor } from "./celledit";
 import { dataBlock, looksLikeHeader, applyFilters, filterState, setFilterState, mapFilterState, clearFilterState, filterBottom, showFilterPopup, displayOf, columnFiltered, FormulaRowTest } from "./filter";
 import { shiftFormula, LineMap, insertLines, deleteLines, moveLines } from "./formula/tokens";
 import { printDialog, printSheet } from "./print";
+import { pictureTools, PICTURE_TYPES } from "./pictures";
+import { cellPicture, releasePictures } from "./drawings";
 import { pivotDialog, computePivot, pivotDefs, PivotDef } from "./pivot";
 import { setDarkMode } from "../docx/props";
 import { el, showMenu, MenuItem, tooltip, closeAllPopups, icon, showPopup } from "../ui/widgets";
@@ -154,6 +156,7 @@ function goToRef(text: string) {
 
 function installWorkbook(wbk: Workbook, path: string | null, kind: Kind) {
   if (app.editor?.active) app.editor.finish(null, false);
+  releasePictures();
   app.wb = wbk; app.path = path; app.kind = kind;
   app.styles = new StyleResolver(wbk);
   app.engine = new Engine(wbk);
@@ -567,6 +570,7 @@ const gridEvents: GridEvents = {
   onFilterButton(c, r, x, y) { filterPopup(c, r, x, y); },
   onMoveRange(src, dst, copy) { moveRange(src, dst, copy); },
   onMoveHeader(axis, from1, from2, before) { moveHeader(axis, from1, from2, before); },
+  onPlaceObject(i, p) { pictures.place(i, p, "Move or resize"); },
 };
 
 /** Drag a column/row header to reorder it (insert, sliding the others over). */
@@ -595,7 +599,7 @@ function installGridExtras() {
   g.host.addEventListener("mousedown", (e) => {
     const ed = app.editor;
     if (!ed || !ed.active || e.button !== 0 || !ed.canPointNow()) return;
-    const hit = g.hitTest(e);
+    const hit = g.hitTest(e, true);
     if (hit.type !== "cell" && hit.type !== "colHeader" && hit.type !== "rowHeader") return;
     e.preventDefault(); e.stopPropagation();
     ed.suppressBlur = true;
@@ -607,7 +611,7 @@ function installGridExtras() {
     };
     const start = hit;
     ed.pointWithMouse(rangeFor(hit, start), other);
-    const mm = (ev: MouseEvent) => { const h = g.hitTest(ev); if (h.type === "cell" || h.type === "colHeader" || h.type === "rowHeader") ed.pointWithMouse(rangeFor(h, start), other); };
+    const mm = (ev: MouseEvent) => { const h = g.hitTest(ev, true); if (h.type === "cell" || h.type === "colHeader" || h.type === "rowHeader") ed.pointWithMouse(rangeFor(h, start), other); };
     const mu = () => { window.removeEventListener("mousemove", mm); window.removeEventListener("mouseup", mu); ed.suppressBlur = false; ed.endPointing(); };
     window.addEventListener("mousemove", mm);
     window.addEventListener("mouseup", mu);
@@ -635,13 +639,15 @@ function updateNameBox() {
 function cellEditText(cell: Cell | undefined): string {
   if (!cell) return "";
   if (cell.f !== undefined) return "=" + cell.f;
+  if (cellPicture(wb(), cell)) return "";
   return editText(cell.v, styles().get(cell.s).numFmt, wb().date1904);
 }
 
 function updateFbar() {
   if (!app.grid || app.editor?.active) return;
   const { r, c } = grid().selection.active;
-  finput.value = cellEditText(sheet().cells.get(key(r, c)));
+  const cell = sheet().cells.get(key(r, c));
+  finput.value = cellPicture(wb(), cell) ? "Picture" : cellEditText(cell);
   updateNameBox();
 }
 
@@ -747,6 +753,12 @@ function layout(label: string, mutate: () => void) {
   updateStatus();
   updateToolbarState();
 }
+
+/** Pictures, shapes and charts over the cells. */
+const pictures = pictureTools({
+  wb, sheet, grid, flash, mod: MOD,
+  apply(entry) { const before = selSnapshot(); pushEntry(entry(), before); grid().invalidate(); setDirty(true); updateToolbarState(); },
+});
 
 function undo() {
   if (app.editor?.active) { app.editor.finish(null, false); }
@@ -905,6 +917,7 @@ function onCopyCut(e: ClipboardEvent, cut: boolean) {
   if (pendingCopy) { e.preventDefault(); e.clipboardData.setData("text/plain", pendingCopy.text); e.clipboardData.setData("text/html", pendingCopy.html); pendingCopy = null; return; }
   if (t !== keyProxy || !app.grid || app.editor?.active) return; // find bar, name box, cell editor: native behaviour
   e.preventDefault();
+  if (pictures.picked()) { pictures.copy(cut); return; }
   const clip = prepareCopy(cut);
   if (clip) {
     e.clipboardData.setData("text/plain", clip.text); e.clipboardData.setData("text/html", clip.html);
@@ -922,6 +935,7 @@ document.addEventListener("paste", (e) => {
   e.preventDefault();
   const cd = e.clipboardData;
   if (!cd) return;
+  if (pictures.pasteFrom(cd)) return;
   const mode = pendingPasteMode; pendingPasteMode = "all";
   doPaste(cd.getData("text/html") || null, cd.getData("text/plain") || "", mode);
 });
@@ -969,6 +983,7 @@ async function writeOsClipboard(text: string, html: string) {
 /** Menu / context-menu copy: no native event fires, so write the OS clipboard ourselves. */
 function copySelection(cut: boolean) {
   if (app.editor?.active) return; // textarea handles its own copy
+  if (pictures.picked()) { pictures.copy(cut); return; }
   const clip = prepareCopy(cut);
   if (clip) void writeOsClipboard(clip.text, clip.html);
 }
@@ -978,6 +993,7 @@ async function pasteFromSystem(mode: PasteMode = "all") {
   let html: string | null = null, text = "";
   try {
     const items: ClipboardItem[] = await (navigator.clipboard as any).read();
+    if (await pictures.pasteItems(items)) return;
     for (const it of items) {
       if (it.types.includes("text/html")) html = await (await it.getType("text/html")).text();
       if (it.types.includes("text/plain")) text = await (await it.getType("text/plain")).text();
@@ -2124,6 +2140,7 @@ function numberFormatMenu(): MenuItem[] {
 function showContextMenu(e: MouseEvent, hit: Hit) {
   closeAllPopups();
   const at = { x: e.clientX, y: e.clientY };
+  if (hit.type === "object") { grid().pick(hit.i); pictures.menu(at); return; }
   const s = sheet();
   if (hit.type === "colHeader") {
     if (!grid().selection.ranges.some((rg) => isWholeCols(rg) && hit.c >= rg.c1 && hit.c <= rg.c2)) grid().selectCols(hit.c, hit.c);
@@ -2277,6 +2294,7 @@ function buildMenubar() {
         { label: `${nc} column${nc > 1 ? "s" : ""} right`, action: () => insertCols(c2 + 1, nc) },
         { sep: true },
         { label: "Sheet", key: "Shift+F11", action: () => addSheet() },
+        { label: "Picture…", action: () => { void pictures.insertFromFile(); } },
         { label: "Link…", key: `${MOD}+K`, action: () => insertLink() },
         { label: "Function", submenu: ["SUM", "AVERAGE", "COUNT", "MAX", "MIN", "IF", "XLOOKUP", "VLOOKUP", "CONCAT", "LEFT", "RIGHT", "TEXT", "TODAY", "SUMIF", "COUNTIF"].map((f) => ({ label: f, action: () => insertFunction(f) })) },
         { sep: true },
@@ -2685,6 +2703,7 @@ function installGlobalKeys() {
     const g = grid();
     const shift = e.shiftKey, alt = e.altKey;
     const prevent = () => e.preventDefault();
+    if (pictures.keydown(e)) return;
     // ---- navigation
     if (k.startsWith("Arrow") && !alt) {
       prevent();
@@ -2819,7 +2838,9 @@ async function boot() {
   updateStatus();
   gridHost.addEventListener("mousedown", () => { if (app.welcome) hideWelcome(); });
 
-  const openPaths = (paths: string[]) => { for (const p of paths) { if (untouched()) openPath(p); else F.openInNewWindow(p); } };
+  const openPaths = (paths: string[]) => { for (const p of paths) {
+    if (PICTURE_TYPES.includes(F.extname(p).toLowerCase())) { if (!app.welcome) void pictures.insertPath(p).catch((e) => flash(String(e))); continue; }
+    if (untouched()) openPath(p); else F.openInNewWindow(p); } };
   await F.onBackendEvent("open-files", async () => openPaths(await F.takePendingOpens()));
   // Native macOS menu clicks arrive as "menu-action" and are handled in native-menu.ts.
 
@@ -2843,7 +2864,7 @@ async function boot() {
   F.onCloseRequested(leaving);
   if (__WEB_BUILD__) F.warnOnClose(() => app.dirty);
   F.onFileDrop((paths) => openPaths(paths), (over) => $("workspace").classList.toggle("drop-target", over));
-  (window as any).om = { app, openPath, save, writeTo, wb: () => app.wb, grid: () => app.grid, sheet, applyChanges, setZoom, setTheme, setLocaleId, loadXlsx, writeXlsx };
+  (window as any).om = { app, pictures, openPath, save, writeTo, wb: () => app.wb, grid: () => app.grid, sheet, applyChanges, setZoom, setTheme, setLocaleId, loadXlsx, writeXlsx };
 }
 
 function revealWindow() { if (app.shown) return; app.shown = true; F.showWindow(); }

@@ -10,6 +10,7 @@ import { shiftFormula, renameSheetInFormula, dropSheetRefs, moveRefs, normalizeF
 import { rewriteRefs, moveAttached } from "./blocks";
 import { parseInput, isDateFormat, locale, serialToDate, dateToSerial, formatCodeFor } from "./numfmt";
 import { isIdText } from "./csv";
+import { copyDrawing } from "./drawings";
 
 /** `sheet` is the sheet itself: its place among the tabs may have changed by the time of an undo. */
 export interface SelSnapshot { sheet: Sheet; ranges: Range[]; active: { r: number; c: number }; }
@@ -453,7 +454,7 @@ export function removeSheet(wb: Workbook, idx: number) {
   if (wb.active >= wb.sheets.length) wb.active = wb.sheets.length - 1;
 }
 
-/** Copy a sheet to the place right after it. Parts of its own (pictures, charts, tables, comments) are not copied. */
+/** Copy a sheet to the place right after it, with its pictures. Other parts of its own (charts, tables, comments) are not copied. */
 export function duplicateSheet(wb: Workbook, idx: number, name: string): Sheet {
   const src = wb.sheets[idx];
   const copy = newSheet(name, Math.max(0, ...wb.sheets.map((s) => s.sheetId)) + 1, "", "");
@@ -473,6 +474,7 @@ export function duplicateSheet(wb: Workbook, idx: number, name: string): Sheet {
   copy.rawRootAttrs = src.rawRootAttrs.replace(/\s+xr:uid="[^"]*"/, "");
   copy.dirty = true;
   wb.sheets.splice(idx + 1, 0, copy);
+  copyDrawing(wb, src, copy);
   return copy;
 }
 

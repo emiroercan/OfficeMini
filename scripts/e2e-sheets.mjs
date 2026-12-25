@@ -224,6 +224,23 @@ try {
     await click(...(await at("A1"))); await rightClick(await at("A1")); await menu("Freeze", "1 row"); eq(await state(), [1, true, 4], "freeze");
     await undo(); eq(await state(), [0, true, 4], "undo freeze"); await undo(); eq(await state(), [0, false, 4], "undo hide");
   });
+  await check("pictures: put in, dragged, resized, copied, deleted, undone, saved", async (eq) => {
+    await fresh({ Sheet1: [[1, 2], [3, 4]] });
+    // kind and place of each: cell of the corner, size in px
+    const list = () => js(async () => { const D = await import("/src/sheets/drawings.ts"), g = om.grid(); return D.shapesOf(om.wb(), om.sheet()).map((s) => { const b = g.objectBox(s), p = g.placement(b); return `${s.kind} ${p.from.r},${p.from.c} ${Math.round(b.w)}x${Math.round(b.h)}`; }); });
+    const mid = (i, fx = 0.5, fy = 0.5) => js(async (i, fx, fy) => { const D = await import("/src/sheets/drawings.ts"), g = om.grid(), b = g.objectBox(D.shapesOf(om.wb(), om.sheet())[i]), o = g.canvas.getBoundingClientRect(), z = g.cellRect(0, 0), c = g.boxOf(0, 0); return [o.left + z.x - c.x + b.x + b.w * fx, o.top + z.y - c.y + b.y + b.h * fy]; }, i, fx, fy);
+    await select("B3");
+    await js(async () => { const c = document.createElement("canvas"); c.width = 200; c.height = 100; const g = c.getContext("2d"); g.fillStyle = "#c64"; g.fillRect(0, 0, 200, 100); const b = await new Promise((r) => c.toBlob(r)); await om.pictures.insert(new Uint8Array(await b.arrayBuffer()), "png", "red.png"); });
+    eq(await list(), ["picture 2,1 200x100"], "put in");
+    let p = await mid(0); await drag(p, [p[0] + 64 * 3, p[1] + 20 * 4]); eq(await list(), ["picture 6,4 200x100"], "dragged");
+    p = await mid(0, 1, 1); await drag(p, [p[0] + 100, p[1] + 10]); eq(await list(), ["picture 6,4 300x150"], "resized in proportion");
+    await press("c", "ctrl"); await sleep(250); await press("v", "ctrl"); await sleep(300); eq((await list()).length, 2, "pasted"); eq((await list())[1].split(" ")[2], "300x150", "size of the copy");
+    await press("Delete"); await sleep(50); eq((await list()).length, 1, "deleted");
+    await select("A1"); await press("Delete"); eq(await get("A1"), [null], "Delete is for the cell again"); await undo(2); eq((await list()).length, 2, "delete undone"); await undo(); eq((await list()).length, 1, "paste undone");
+    await click(...(await header("2"))); await press("=", "ctrl alt"); await sleep(80); eq(await list(), ["picture 7,4 300x150"], "a row put in above");
+    await js(() => { om.app.wb = om.loadXlsx(om.writeXlsx(om.wb()), null); om.grid().wb = om.app.wb; om.grid().setSheet(0); om.grid().invalidate(); }); eq(await list(), ["picture 7,4 300x150"], "saved and opened");
+    await undo(4);
+  });
   await check("a saved workbook opens again as it was", async (eq) => {
     await fresh({ Sheet1: [["=TODAY()", "x\ny"], [1.5, "=A2*2"]] });
     await select("A2"); await press("4", "ctrl shift"); await sleep(50);

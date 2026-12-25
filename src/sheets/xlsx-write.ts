@@ -8,6 +8,7 @@ import { formulaToFile, brokenFormula } from "./formula/tokens";
 import { Engine } from "./formula/engine";
 import { decodeText } from "./xlsx-read";
 import { relsPartOf, sheetParts, syncTables } from "./blocks";
+import { linkDrawing } from "./drawings";
 
 const XML = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n';
 const NS_SS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
@@ -141,7 +142,7 @@ const ST_ERRORS = new Set(["#NULL!", "#DIV/0!", "#VALUE!", "#REF!", "#NAME?", "#
 
 function cellXml(cell: Cell, r: number, c: number, sst: SstBuilder, needsArray: (f: string) => boolean): string {
   const ref = cellRef(r, c);
-  const sAttr = cell.s ? ` s="${cell.s}"` : "";
+  const sAttr = (cell.s ? ` s="${cell.s}"` : "") + (cell.cm && cell.f !== undefined ? ` cm="${cell.cm}"` : "") + (cell.vm ? ` vm="${cell.vm}"` : "");
   let f = cell.rawF || "";
   const v = cell.v;
   if (cell.f !== undefined) {
@@ -347,12 +348,14 @@ export function writeXlsx(wb: Workbook, ext?: string): Uint8Array {
   wb.sheets.forEach((sheet, i) => {
     const registered = !!sheet.rId && new RegExp(`\\sId="${escapeRe(sheet.rId)}"`).test(rels) && pkg.has(sheet.part);
     if (!registered) {
-      if (!sheet.part || pkg.has(sheet.part)) { sheet.part = `${wbDir}/worksheets/sheet${i + 1}.xml`; let n = i + 1; while (pkg.has(sheet.part)) { n++; sheet.part = `${wbDir}/worksheets/sheet${n}.xml`; } }
+      const taken = (p: string) => pkg.has(p) || wb.sheets.some((o) => o !== sheet && o.part === p);
+      if (!sheet.part || taken(sheet.part)) { let n = i + 1; while (taken(`${wbDir}/worksheets/sheet${n}.xml`)) n++; sheet.part = `${wbDir}/worksheets/sheet${n}.xml`; }
       sheet.rId = addRel(REL_SHEET, "worksheets/" + sheet.part.split("/").pop());
       sheet.dirty = true;
       ensureContentType(pkg, sheet.part, CT_SHEET);
     }
     sheet.view.tabSelected = i === wb.active;
+    linkDrawing(wb, sheet);
     if (sheet.dirty) linkRels(pkg, sheet);
     else selectTab(pkg, sheet.part, i === wb.active);
     if (sheet.dirty || isNew) { pkg.setText(sheet.part, sheetXml(sheet, wb, sst)); sheet.dirty = false; }

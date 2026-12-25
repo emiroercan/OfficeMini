@@ -4,6 +4,7 @@
 import { Sheet, Workbook, Range, Cell, key, colName, colWidthChars, colHidden, charsToPx, rowHeightPx, mergeAt, inRange, normRange, Hyperlink, MAXC, MAXR, isError } from "./model";
 import { StyleResolver, CellStyle } from "./render-style";
 import { fontFamilyCss } from "./render-style";
+import { Shape, Box, Corner, Placement, shapesOf, paintShape, paintPicture, pictureOf, cellPicture } from "./drawings";
 
 export type Hit =
   | { type: "cell"; r: number; c: number }
@@ -14,7 +15,10 @@ export type Hit =
   | { type: "rowResize"; r: number }
   | { type: "fillHandle"; r: number; c: number }
   | { type: "filterBtn"; c: number; r: number }
+  | { type: "object"; i: number; grip: Grip }
   | { type: "outside" };
+/** What of a picture is held: the picture itself, or one of the eight squares round it. */
+export type Grip = "move" | "n" | "s" | "e" | "w" | "ne" | "nw" | "se" | "sw";
 
 export interface GridEvents {
   onSelect(): void;
@@ -29,6 +33,8 @@ export interface GridEvents {
   onMoveRange(src: Range, dst: Range, copy: boolean): void;
   /** Drag a column/row header to reorder: move block [from1..from2] to before index `before`. */
   onMoveHeader(axis: "row" | "col", from1: number, from2: number, before: number): void;
+  /** A picture was dragged to another place or size. */
+  onPlaceObject(i: number, p: Placement): void;
 }
 
 export interface Selection { ranges: Range[]; active: { r: number; c: number }; anchor: { r: number; c: number }; }
@@ -53,6 +59,12 @@ const RESIZE_SLOP = 3;
 /** Second press on the same border within this long is a double-click (Windows' default). */
 const DOUBLE_PRESS_MS = 500;
 
+/** The eight squares round a selected picture. */
+function grips(b: Box): [Grip, number, number][] {
+  const mx = b.x + b.w / 2, my = b.y + b.h / 2, r = b.x + b.w, d = b.y + b.h;
+  return [["nw", b.x, b.y], ["n", mx, b.y], ["ne", r, b.y], ["e", r, my], ["se", r, d], ["s", mx, d], ["sw", b.x, d], ["w", b.x, my]];
+}
+
 export class Grid {
   host: HTMLElement;
   private spacer: HTMLElement;
@@ -73,7 +85,7 @@ export class Grid {
   private colors!: Colors;
   private fontCache = new Map<string, string>();
   private textCache = new WeakMap<Cell, { key: string; text: string; color: string | null; align: string | null }>();
-  private drag: null | { kind: "select" | "col" | "row" | "resizeCol" | "resizeRow" | "fill" | "move" | "moveCol" | "moveRow" | "deselect"; start: { r: number; c: number }; additive?: boolean; index?: number; startPos?: number; startSize?: number; fillTarget?: Range; moveTarget?: Range; moveCopy?: boolean; moveFrom?: [number, number]; headerBefore?: number; moved?: boolean; base?: Range[] } = null;
+  private drag: null | { kind: "select" | "col" | "row" | "resizeCol" | "resizeRow" | "fill" | "move" | "moveCol" | "moveRow" | "deselect" | "object"; start: { r: number; c: number }; obj?: { i: number; grip: Grip; x: number; y: number; box: Box; now: Box | null }; additive?: boolean; index?: number; startPos?: number; startSize?: number; fillTarget?: Range; moveTarget?: Range; moveCopy?: boolean; moveFrom?: [number, number]; headerBefore?: number; moved?: boolean; base?: Range[] } = null;
   /** While dragging a header to reorder: the axis and the boundary the block would drop before. */
   private moveIndicator: { axis: "row" | "col"; before: number } | null = null;
   private autoScroll = 0;
@@ -84,6 +96,8 @@ export class Grid {
   pageBreaks: { rows: number[]; cols: number[] } | null = null;
   /** Range last copied/cut: drawn with a marching dashed outline until Esc / paste. */
   clipRange: Range | null = null;
+  /** The picture or shape that is selected, by its place among those of the sheet. */
+  picked: number | null = null;
   /** Show formula text instead of values. */
   showFormulas = false;
   /** Columns with an active filter get a filled funnel. */
@@ -132,6 +146,7 @@ export class Grid {
 
   setSheet(i: number) {
     this.sheetIndex = Math.max(0, Math.min(i, this.wb.sheets.length - 1));
+    this.picked = null;
     const s = this.sheet();
     this.textCache = new WeakMap();
     this.fitCache.clear();
@@ -210,6 +225,10 @@ export class Grid {
     // keep any extent already grown (an edit must not snap the view back), reset by setSheet
     this.ncols = Math.min(MAXC, Math.max(this.ncols, s.maxCol + 1, DEFAULT_COLS));
     this.nrows = Math.min(MAXR, Math.max(this.nrows, s.maxRow + 1, DEFAULT_ROWS));
+    for (const { anchor: a } of shapesOf(this.wb, s)) {   // pictures below or beside the data can be scrolled to
+      const end = a.to || (a.from && a.size ? { c: a.from.c + Math.ceil(a.size.w / 64), r: a.from.r + Math.ceil(a.size.h / 20) } : null);
+      if (end) { this.ncols = Math.min(MAXC, Math.max(this.ncols, end.c + 2)); this.nrows = Math.min(MAXR, Math.max(this.nrows, end.r + 2)); }
+    }
     const z = this.zoom;
     const cx: number[] = [0];
     for (let c = 0; c < this.ncols; c++) cx.push(cx[c] + (colHidden(s, c) ? 0 : Math.round(charsToPx(colWidthChars(s, c)) * z)));
@@ -320,10 +339,82 @@ export class Grid {
     }
   }
 
-  hitTest(e: MouseEvent): Hit {
+  /** `cells`: look through what lies over the cells. */
+  hitTest(e: MouseEvent, cells = false): Hit {
     const rect = this.canvas.getBoundingClientRect();
     const px = e.clientX - rect.left, py = e.clientY - rect.top;
-    return this.hitAt(px, py);
+    return (!cells && this.objectAt(px, py)) || this.hitAt(px, py);
+  }
+
+  // ---- pictures and shapes -------------------------------------------------------
+
+  /** A point of the canvas in the coordinates of the whole sheet (px at the current zoom). */
+  private contentAt(px: number, py: number): { x: number; y: number } {
+    const x = px - HEADER_W * this.zoom, y = py - HEADER_H * this.zoom;
+    return { x: x < this.frozenW() ? x : x + this.host.scrollLeft, y: y < this.frozenH() ? y : y + this.host.scrollTop };
+  }
+  /** Where a shape stands, in the same coordinates. */
+  objectBox(s: Shape): Box {
+    const z = this.zoom, { from, to, pos, size } = s.anchor;
+    const at = (k: Corner) => ({ x: this.colStart(k.c) + Math.min(k.dx * z, this.colWidthPx(k.c)), y: this.rowStart(k.r) + Math.min(k.dy * z, this.rowHeightPxZ(k.r)) });
+    const a = from ? at(from) : { x: (pos?.x || 0) * z, y: (pos?.y || 0) * z };
+    if (to) { const b = at(to); return { ...a, w: Math.max(0, b.x - a.x), h: Math.max(0, b.y - a.y) }; }
+    return { ...a, w: (size?.w || 0) * z, h: (size?.h || 0) * z };
+  }
+  /** The cells under a box, as the file wants them. */
+  placement(b: Box): Placement {
+    const z = this.zoom, at = (x: number, y: number): Corner => { const c = this.colIndexAt(x), r = this.rowIndexAt(y); return { c, dx: Math.max(0, x - this.colStart(c)) / z, r, dy: Math.max(0, y - this.rowStart(r)) / z }; };
+    return { from: at(b.x, b.y), to: at(b.x + b.w, b.y + b.h), w: b.w / z, h: b.h / z, x: b.x / z, y: b.y / z };
+  }
+  /** Box of a cell in the coordinates of the whole sheet. */
+  boxOf(r: number, c: number): Box { return { x: this.colStart(c), y: this.rowStart(r), w: this.colWidthPx(c), h: this.rowHeightPxZ(r) }; }
+  /** Room for something that reaches beyond the rows and columns there are. */
+  ensureBox(b: Box) {
+    const { rows, cols } = this.extent(), x = b.x + b.w - this.colStart(cols), y = b.y + b.h - this.rowStart(rows);
+    if (x > 0 || y > 0) this.ensureExtent(rows - 1 + Math.max(0, Math.ceil(y / Math.max(8, this.rowHeightPxZ(rows)))), cols - 1 + Math.max(0, Math.ceil(x / Math.max(8, this.colWidthPx(cols)))));
+  }
+  private objectAt(px: number, py: number): Hit | null {
+    if (px < HEADER_W * this.zoom || py < HEADER_H * this.zoom || px > this.host.clientWidth || py > this.host.clientHeight) return null;
+    const shapes = shapesOf(this.wb, this.sheet());
+    if (!shapes.length) return null;
+    const p = this.contentAt(px, py), d = 5;
+    if (this.picked !== null && shapes[this.picked]) {
+      for (const [grip, x, y] of grips(this.objectBox(shapes[this.picked]))) if (Math.abs(p.x - x) <= d && Math.abs(p.y - y) <= d) return { type: "object", i: this.picked, grip };
+    }
+    for (let i = shapes.length - 1; i >= 0; i--) {
+      const b = this.objectBox(shapes[i]), t = shapes[i].kind === "shape" ? 3 : 0;   // a line has no height to hit
+      if (p.x >= b.x - t && p.x <= b.x + b.w + t && p.y >= b.y - t && p.y <= b.y + b.h + t && (b.w > 0 || b.h > 0)) return { type: "object", i, grip: "move" };
+    }
+    return null;
+  }
+  pick(i: number | null) { if (this.picked === i) return; this.picked = i; this.schedule(); this.ev.onSelect(); }
+  private dragObject(e: MouseEvent, px: number, py: number) {
+    const o = this.drag!.obj!, p = this.contentAt(px, py), g = o.grip, b = o.box;
+    let dx = p.x - o.x, dy = p.y - o.y;
+    if (!o.now && Math.abs(dx) < 3 && Math.abs(dy) < 3) return;
+    if (g === "move") { if (e.shiftKey) { if (Math.abs(dx) > Math.abs(dy)) dy = 0; else dx = 0; } o.now = { x: Math.max(0, b.x + dx), y: Math.max(0, b.y + dy), w: b.w, h: b.h }; }
+    else {
+      const min = 6 * this.zoom, left = g.includes("w"), top = g.includes("n");
+      let w = g === "n" || g === "s" ? b.w : Math.max(min, b.w + (left ? -dx : dx)), h = g === "e" || g === "w" ? b.h : Math.max(min, b.h + (top ? -dy : dy));
+      const picture = shapesOf(this.wb, this.sheet())[o.i]?.kind === "picture";
+      if (g.length === 2 && picture !== e.shiftKey && b.w && b.h) { const f = Math.max(w / b.w, h / b.h); w = b.w * f; h = b.h * f; }   // a picture keeps its proportions, a shape does with Shift
+      o.now = { x: left ? Math.max(0, b.x + b.w - w) : b.x, y: top ? Math.max(0, b.y + b.h - h) : b.y, w, h };
+    }
+    this.schedule();
+    this.autoScrollWith(px, py);
+  }
+  private drawObjects(clip: [number, number, number, number], ox: number, oy: number) {
+    const shapes = shapesOf(this.wb, this.sheet());
+    if (!shapes.length) return;
+    const ctx = this.ctx, ready = () => this.schedule(), held = this.drag?.kind === "object" ? this.drag.obj! : null;
+    shapes.forEach((s, i) => {
+      const b = held?.i === i && held.now ? held.now : this.objectBox(s), at = { ...b, x: ox + b.x, y: oy + b.y }, m = s.rot ? Math.max(b.w, b.h) : 2;
+      if (at.x > clip[0] + clip[2] + m || at.x + b.w < clip[0] - m || at.y > clip[1] + clip[3] + m || at.y + b.h < clip[1] - m) return;
+      paintShape(ctx, this.wb, s, at, this.zoom, this.dpr, ready);
+      if (i !== this.picked) return;
+      ctx.strokeStyle = this.colors.accent; ctx.lineWidth = 1.5; ctx.strokeRect(at.x, at.y, at.w, at.h);
+      for (const [, x, y] of grips(at)) { ctx.fillStyle = "#ffffff"; ctx.fillRect(x - 4, y - 4, 8, 8); ctx.strokeStyle = this.colors.accent; ctx.lineWidth = 1.5; ctx.strokeRect(x - 4, y - 4, 8, 8); }
+    });
   }
 
   hitAt(px: number, py: number): Hit {
@@ -383,6 +474,7 @@ export class Grid {
 
   setActive(r: number, c: number, extend = false) {
     r = Math.max(0, Math.min(MAXR - 1, r)); c = Math.max(0, Math.min(MAXC - 1, c));
+    this.picked = null;
     this.ensureExtent(r, c);
     if (!extend) this.cursorExt = null;
     const merge = mergeAt(this.sheet(), r, c);
@@ -403,7 +495,7 @@ export class Grid {
   }
 
   setRanges(ranges: Range[], active?: { r: number; c: number }) {
-    this.cursorExt = null;
+    this.cursorExt = null; this.picked = null;
     this.selection.ranges = ranges.map((rg) => this.expandToMerges(rg));
     if (active) this.selection.active = active; else this.selection.active = { r: ranges[0].r1, c: ranges[0].c1 };
     // Only the active cell grows the sheet: whole-column ranges run to the last row by design.
@@ -584,6 +676,14 @@ export class Grid {
     this.host.focus();
     if (e.button === 2) return;
     const shift = e.shiftKey, ctrl = e.ctrlKey || e.metaKey;
+    if (hit.type === "object") {
+      const br = this.canvas.getBoundingClientRect(), p = this.contentAt(e.clientX - br.left, e.clientY - br.top);
+      this.pick(hit.i);
+      this.drag = { kind: "object", start: { r: 0, c: 0 }, obj: { i: hit.i, grip: hit.grip, ...p, box: this.objectBox(shapesOf(this.wb, this.sheet())[hit.i]), now: null } };
+      e.preventDefault();
+      return;
+    }
+    this.picked = null;
     switch (hit.type) {
       case "corner": this.selectAll(); return;
       case "colResize": if (this.pressOnBorder("col", hit.c)) { e.preventDefault(); return; } this.drag = { kind: "resizeCol", start: { r: 0, c: hit.c }, index: hit.c, startPos: e.clientX, startSize: this.colWidthPx(hit.c) }; e.preventDefault(); return;
@@ -653,9 +753,11 @@ export class Grid {
   private onMouseMove(e: MouseEvent) {
     const rect = this.canvas.getBoundingClientRect();
     const px = e.clientX - rect.left, py = e.clientY - rect.top;
+    if (this.drag?.kind === "object") { this.dragObject(e, px, py); return; }
     if (!this.drag) {
-      const hit = this.hitAt(px, py);
+      const hit = this.objectAt(px, py) || this.hitAt(px, py);
       let cursor = "cell";
+      if (hit.type === "object") cursor = hit.grip === "move" ? "move" : hit.grip + "-resize";
       if (hit.type === "colResize") cursor = "col-resize";
       else if (hit.type === "rowResize") cursor = "row-resize";
       else if (hit.type === "fillHandle") cursor = "crosshair";
@@ -756,6 +858,7 @@ export class Grid {
     this.stopAutoScroll();
     if (!d) return;
     this.drag = null;
+    if (d.kind === "object") { const o = d.obj!; if (o.now) this.ev.onPlaceObject(o.i, this.placement(o.now)); this.schedule(); return; }
     if (d.kind === "resizeCol" && this.previewSize) {
       const w = this.previewSize.size / this.zoom;
       const sel = this.selection.ranges[0];
@@ -834,6 +937,7 @@ export class Grid {
     // dblclick for the same gesture must not fit it again.
     if (Date.now() - this.autofitAt < 600) return;
     const hit = this.hitTest(e);
+    if (hit.type === "object") return;
     // Double-clicking the fill handle (bottom-right of the selection) fills down, like Excel.
     if (hit.type === "fillHandle") { this.autoFillDown(); return; }
     if (hit.type === "colResize") { this.ev.onAutoFit("col", hit.c); return; }
@@ -945,6 +1049,7 @@ export class Grid {
       ctx.beginPath(); ctx.rect(reg.clip[0], reg.clip[1], Math.max(0, reg.clip[2]), Math.max(0, reg.clip[3])); ctx.clip();
       this.drawCells(reg.rows, reg.cols, reg.ox, reg.oy);
       this.drawSelection(reg.ox, reg.oy);
+      this.drawObjects(reg.clip, reg.ox, reg.oy);
       ctx.restore();
     }
     // frozen split lines
@@ -1191,6 +1296,12 @@ export class Grid {
 
   private drawText(r: number, c: number, cell: Cell, cs: CellStyle, x: number, y: number, w: number, h: number, _ov: any[]) {
     const ctx = this.ctx, s = this.sheet(), z = this.zoom;
+    const picture = cell.vm ? cellPicture(this.wb, cell) : null;
+    if (picture) {
+      const size = this.pictureSize(picture), f = size ? Math.min((w - 2) / size.w, (h - 2) / size.h) : 0;
+      if (size && f > 0) paintPicture(ctx, this.wb, picture, { x: x + (w - size.w * f) / 2, y: y + (h - size.h * f) / 2, w: size.w * f, h: size.h * f }, null, null, z, this.dpr, () => this.schedule());
+      return;
+    }
     const d = this.displayText(cell, cs, cell.s);
     let text = d.text;
     if (!text) return;
@@ -1276,6 +1387,11 @@ export class Grid {
       if (ty - fontPx > y + h) break;
     }
     ctx.restore();
+  }
+
+  private pictureSize(part: string): { w: number; h: number } | null {
+    const l = pictureOf(this.wb, part, () => this.schedule());
+    return l?.ok ? { w: l.img.naturalWidth || 300, h: l.img.naturalHeight || 150 } : null;
   }
 
   private drawSelection(ox: number, oy: number) {

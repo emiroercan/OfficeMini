@@ -325,6 +325,9 @@ function parseCell(cEl: Element, sst: string[], date1904: boolean, decls: Map<st
   if (arr) cell.arr = arr;
   if (rich) cell.rich = rich;
   if (rawF) cell.rawF = rawF;
+  const vm = num(cEl, "vm"), cm = num(cEl, "cm");
+  if (vm) cell.vm = vm;
+  if (cm) cell.cm = cm;
   return cell;
 }
 

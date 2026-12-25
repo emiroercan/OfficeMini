@@ -181,10 +181,10 @@ export function readArt(root: Element, w: number, h: number, r: Reader): Art | n
         const x = child(children(c).find((k) => k.localName === "grpSpPr") || c, NS.a, "xfrm"), g = (n: string) => (x ? child(x, NS.a, n) : null);
         const sx = (num(g("ext"), "cx") / (num(g("chExt"), "cx") || 1)) * s.sx, sy = (num(g("ext"), "cy") / (num(g("chExt"), "cy") || 1)) * s.sy;
         all(c, { x: s.x + (num(g("off"), "x") - s.cx) * s.sx, y: s.y + (num(g("off"), "y") - s.cy) * s.sy, sx: sx || s.sx, sy: sy || s.sy, cx: num(g("chOff"), "x"), cy: num(g("chOff"), "y") }, fill);
-      } else if (c.localName === "wsp" || c.localName === "pic") one(c, s, fill);
+      } else if (["wsp", "sp", "cxnSp", "pic"].includes(c.localName)) one(c, s, fill);
     }
   };
-  if (root.localName === "wgp" || root.localName === "wpc") {
+  if (["wgp", "wpc", "grpSp"].includes(root.localName)) {
     const pr = children(root).find((c) => c.localName === "grpSpPr") || null, x = pr ? child(pr, NS.a, "xfrm") : null, g = (n: string) => (x ? child(x, NS.a, n) : null);
     const cw = num(g("chExt"), "cx") || num(g("ext"), "cx"), ch = num(g("chExt"), "cy") || num(g("ext"), "cy"), unit = emuToPx(1);
     all(root, { x: 0, y: 0, sx: cw ? w / cw : unit, sy: ch ? h / ch : unit, cx: num(g("chOff"), "x"), cy: num(g("chOff"), "y") }, null);
