@@ -24,6 +24,8 @@ import { shiftFormula, LineMap, insertLines, deleteLines, moveLines } from "./fo
 import { printDialog, printSheet } from "./print";
 import { pictureTools, PICTURE_TYPES } from "./pictures";
 import { cellPicture, releasePictures } from "./drawings";
+import { Rule, ListItem, ruleAt, hasList, listItems, sameItem, accepts, setRule } from "./validation";
+import { showChoices, refuse, ruleDialog, cellTip } from "./validation-ui";
 import { pivotDialog, computePivot, pivotDefs, PivotDef } from "./pivot";
 import { setDarkMode } from "../docx/props";
 import { el, showMenu, MenuItem, tooltip, closeAllPopups, icon, showPopup } from "../ui/widgets";
@@ -555,7 +557,7 @@ function isWholeRows(rg: Range) { return rg.c1 === 0 && rg.c2 >= MAXC - 1; }
 function rawSel(): Range { const s = grid().selection; return s.ranges[s.ranges.length - 1]; }
 
 const gridEvents: GridEvents = {
-  onSelect() { if (!app.grid) return; if (!app.editor?.active) updateFbar(); updateNameBox(); updateStatus(); updateToolbarState(); if (app.findbar?.visible) app.findbar.moved(); },
+  onSelect() { if (!app.grid) return; updateCellTip(); if (!app.editor?.active) updateFbar(); updateNameBox(); updateStatus(); updateToolbarState(); if (app.findbar?.visible) app.findbar.moved(); },
   onEdit(seed) { beginEdit(seed, seed !== null); },
   onContextMenu(e, hit) { showContextMenu(e, hit); },
   onColResize(c, w, all) { layout("Resize column", () => { for (const cc of all) setColWidth(sheet(), cc, pxToChars(w)); }); void c; },
@@ -568,6 +570,7 @@ const gridEvents: GridEvents = {
   onFill(src, dst) { const ch = fillChanges(wb(), sheet(), src, dst); applyChanges(ch, "Fill"); grid().setRanges([{ r1: Math.min(src.r1, dst.r1), c1: Math.min(src.c1, dst.c1), r2: Math.max(src.r2, dst.r2), c2: Math.max(src.c2, dst.c2) }], { ...grid().selection.active }); },
   onLink(hl) { openLink(hl); },
   onFilterButton(c, r, x, y) { filterPopup(c, r, x, y); },
+  onListButton(r, c) { openList(r, c); },
   onMoveRange(src, dst, copy) { moveRange(src, dst, copy); },
   onMoveHeader(axis, from1, from2, before) { moveHeader(axis, from1, from2, before); },
   onPlaceObject(i, p) { pictures.place(i, p, "Move or resize"); },
@@ -585,7 +588,7 @@ function moveHeader(axis: "row" | "col", from1: number, from2: number, before: n
 function installGridExtras() {
   const g = grid();
   // Overlay follows scrolling; Ctrl+wheel zooms (passive so scrolling never waits).
-  g.host.addEventListener("scroll", () => { if (app.editor?.active) app.editor.placeOverlay(); }, { passive: true });
+  g.host.addEventListener("scroll", () => { cellTip(null); if (app.editor?.active) app.editor.placeOverlay(); }, { passive: true });
   g.host.addEventListener("wheel", (e) => {
     if (!e.ctrlKey) {
       const f = scrollSpeed();
@@ -676,6 +679,15 @@ const editorHost = {
     const old = s.cells.get(key(pos.r, pos.c)) || null;
     const untouchedText = text === ed.initial;   // opened and left as it was: a phone number kept as text stays text
     const cell = untouchedText ? old : inputCell(wb(), s, pos.r, pos.c, text);
+    const rule = !untouchedText && cell ? ruleAt(s, pos.r, pos.c) : null;
+    if (rule && cell && cell.f === undefined) {
+      const items = rule.type === "list" ? listItems(wb(), app.engine!, s, rule, pos.r, pos.c).items : [], known = items.find((i) => i.v === cell.v) || items.find((i) => sameItem(i, cell.v));
+      if (known && typeof known.v === "string" && typeof cell.v === "string") cell.v = known.v;   // "evet" for a list that says "Evet"
+      else if (!known && rule.strict && !accepts(wb(), app.engine!, s, rule, pos.r, pos.c, cell)) {
+        if (rule.strict === "information") flash(rule.text || rule.title || "This value is not one the cell asks for");
+        else { void refused(rule, items, pos, text, cell); return; }
+      }
+    }
     const same = untouchedText || (!old && !cell) || (!!old && !!cell && old.s === cell.s && old.f === cell.f && (old.f !== undefined || old.v === cell.v));
     if (!same) applyChanges([{ r: pos.r, c: pos.c, cell }], "Edit " + cellRef(pos.r, pos.c));
     focusGrid();
@@ -752,6 +764,42 @@ function layout(label: string, mutate: () => void) {
   setDirty(true);
   updateStatus();
   updateToolbarState();
+}
+
+/** A value the rule of its cell does not take: nothing is entered until the user has said what to do. */
+async function refused(rule: Rule, items: ListItem[], pos: { r: number; c: number }, text: string, cell: Cell) {
+  const s = sheet(), answer = await refuse(rule, items);
+  if (sheet() !== s) return;
+  grid().setActive(pos.r, pos.c); focusGrid();
+  if (answer === "keep") applyChanges([{ ...pos, cell }], "Edit " + cellRef(pos.r, pos.c));
+  else if (answer === "retry") { app.editSheet = grid().sheetIdx(); app.editor!.arrowsNavigate = false; app.editor!.begin(text); }
+  updateFbar();
+}
+/** Show the drop-down list of a cell. */
+function openList(r: number, c: number) {
+  const s = sheet(), g = grid(), rule = ruleAt(s, r, c);
+  if (!rule || rule.type !== "list") return;
+  if (app.editor?.active) app.editor.finish(null, false);
+  cellTip(null);
+  const { items, typed } = listItems(wb(), app.engine!, s, rule, r, c), b = g.cellOnScreen(r, c), old = s.cells.get(key(r, c));
+  showChoices({
+    x: b.x, y: b.y + b.h, top: b.y, width: b.w, items, current: (i) => !!old && sameItem(i, old.v), onClose: () => focusGrid(),
+    onPick(i) {
+      if (sheet() !== s) return;
+      applyChanges([{ r, c, cell: typed ? inputCell(wb(), s, r, c, i.text) : { v: i.v, s: old ? old.s : emptyStyle(s, r, c) } }], "Choose " + i.text.slice(0, 30));
+    },
+  });
+}
+function validationDialog() {
+  const s = sheet(), ranges = grid().selection.ranges.map((r) => ({ ...r })), { r, c } = grid().selection.active;
+  ruleDialog(ranges, ruleAt(s, r, c), (rule) => { layout(rule ? "Allowed values" : "Remove rule", () => setRule(s, ranges, rule)); focusGrid(); }, flash);
+}
+/** The hint a rule has for its cell, shown while the cell is selected. */
+function updateCellTip() {
+  cellTip(null);
+  if (!app.grid || app.welcome || app.editor?.active) return;
+  const { r, c } = grid().selection.active, rule = ruleAt(sheet(), r, c);
+  if (rule && (rule.prompt || rule.promptTitle)) cellTip(grid().cellOnScreen(r, c), rule.promptTitle, rule.prompt);
 }
 
 /** Pictures, shapes and charts over the cells. */
@@ -2189,7 +2237,7 @@ function showContextMenu(e: MouseEvent, hit: Hit) {
     ]);
     return;
   }
-  if (hit.type !== "cell") return;
+  if (hit.type !== "cell" && hit.type !== "listBtn") return;
   const rg = rawSel();
   const nr = isWholeCols(rg) ? 1 : rowCount(rg.r1, rg.r2), nc = isWholeRows(rg) ? 1 : colCount(rg.c1, rg.c2);
   const merged = s.merges.some((m) => m.r1 === rg.r1 && m.c1 === rg.c1 && m.r2 === rg.r2 && m.c2 === rg.c2);
@@ -2217,6 +2265,7 @@ function showContextMenu(e: MouseEvent, hit: Hit) {
     { label: merged ? "Unmerge cells" : "Merge cells", action: () => toggleMerge() },
     { label: "Freeze", submenu: freezeMenu() },
     { label: "Number format", submenu: numberFormatMenu() },
+    { label: "Drop-down list and allowed values…", action: () => validationDialog() },
     { sep: true },
     { label: "Column width…", action: () => columnWidthDialog() },
     { label: "Row height…", action: () => rowHeightDialog() },
@@ -2350,6 +2399,7 @@ function buildMenubar() {
       { label: "Pivot table…", action: () => createPivot() },
       { label: "Refresh pivot table", action: () => createPivot(sheet()), disabled: !pivotDefs.get(sheet()) },
       { sep: true },
+      { label: "Drop-down list and allowed values…", action: () => validationDialog() },
       { label: "Remove duplicates…", action: () => removeDuplicatesDialog() },
       { label: "Trim whitespace", action: () => trimWhitespace() },
       { sep: true },
@@ -2712,6 +2762,7 @@ function installGlobalKeys() {
       app.tabStartCol = null;
       return;
     }
+    if (alt && k === "ArrowDown" && !mod && hasList(sheet(), g.selection.active.r, g.selection.active.c)) { prevent(); openList(g.selection.active.r, g.selection.active.c); return; }
     if (alt && (k === "ArrowUp" || k === "ArrowDown") && !mod) { prevent(); nextSheet(k === "ArrowDown" ? 1 : -1); return; }
     if (k === "Tab") { prevent(); if (app.tabStartCol === null) app.tabStartCol = g.selection.active.c; g.moveActive(0, shift ? -1 : 1, false, false); return; }
     if (k === "Enter") {

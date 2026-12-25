@@ -224,6 +224,25 @@ try {
     await click(...(await at("A1"))); await rightClick(await at("A1")); await menu("Freeze", "1 row"); eq(await state(), [1, true, 4], "freeze");
     await undo(); eq(await state(), [0, true, 4], "undo freeze"); await undo(); eq(await state(), [0, false, 4], "undo hide");
   });
+  await check("drop-down lists: made, chosen from, typed, refused, from a range, saved", async (eq) => {
+    const button = (t) => js((t) => { const e = [...document.querySelectorAll(".dialog button")].find((e) => e.textContent === t); if (!e) throw new Error("no button " + t); e.click(); }, t), dialog = () => js(() => document.querySelector(".dialog")?.textContent || null);
+    const arrow = (ref) => js((ref) => { const g = om.grid(), m = /([A-Z]+)(\d+)/.exec(ref), q = g.cellRect(+m[2] - 1, m[1].charCodeAt(0) - 65), o = g.canvas.getBoundingClientRect(); return [o.left + q.x + q.w - 9, o.top + q.y + q.h - 9]; }, ref);
+    const fill = async (values) => { await menu2("Data", "Drop-down list"); await js((v) => { const t = document.querySelector(".rule-dialog textarea"); t.value = v; }, values); await button("Apply"); await sleep(60); };
+    const menu2 = async (title, item) => { await click(...(await js((t) => { const e = [...document.querySelectorAll(".menu-title")].find((e) => e.textContent === t).getBoundingClientRect(); return [e.x + 8, e.y + 8]; }, title))); await sleep(60); await menu(item); await sleep(60); };
+    await fresh({ Sheet1: [["State", "No"]], Two: [["Kargo"], ["İade"], ["Stok"], ["Kargo"]] });
+    await select("A2:A5"); await fill("Açık\nKapalı\n5");
+    await click(...(await arrow("A3"))); await sleep(60); eq(await js(() => [...document.querySelectorAll(".cell-list .item")].map((e) => e.textContent)), ["Açık", "Kapalı", "5"], "choices");
+    await press("ArrowDown"); await press("Enter"); await sleep(40); eq(await get("A3"), ["Kapalı"], "chosen with the keys");
+    await press("ArrowDown", "alt"); await sleep(60); await press("5"); await sleep(30); await press("Enter"); await sleep(40); eq(await get("A3"), [5], "a number is a number");
+    await select("A2"); await type("KAPALI"); await press("Enter"); eq(await get("A2"), ["Kapalı"], "typed in capitals");
+    await select("A4"); await type("else"); await press("Enter"); await sleep(60); eq([await get("A4"), /Açık, Kapalı, 5/.test(await dialog())], [[null], true], "refused");
+    await button("Try again"); await sleep(60); await press("Backspace"); for (let i = 0; i < 3; i++) await press("Backspace"); await type("5"); await press("Enter"); eq([await get("A4"), await dialog()], [[5], null], "tried again");
+    await select("B2"); await fill("=Two!A1:A4"); await press("ArrowDown", "alt"); await sleep(60); eq(await js(() => [...document.querySelectorAll(".cell-list .item")].map((e) => e.textContent)), ["Kargo", "İade", "Stok"], "from another sheet");
+    await type("iade"); await sleep(30); await press("Enter"); await sleep(40); eq(await get("B2"), ["İade"], "narrowed down");
+    await click(...(await header("2"))); await press("=", "ctrl alt"); await sleep(80);
+    await js(() => { om.app.wb = om.loadXlsx(om.writeXlsx(om.wb()), null); om.grid().wb = om.app.wb; om.grid().setSheet(0); });
+    eq(await js(async () => { const V = await import("/src/sheets/validation.ts"); return V.rulesOf(om.sheet()).map((r) => [r.type, r.f1, r.arrow, r.strict, JSON.stringify(r.ranges[0])].join(" ")); }), ['list "Açık,Kapalı,5" true stop {"r1":2,"c1":0,"r2":5,"c2":0}', 'list Two!A1:A4 true stop {"r1":2,"c1":1,"r2":2,"c2":1}'], "saved, after a row was put in");
+  });
   await check("pictures: put in, dragged, resized, copied, deleted, undone, saved", async (eq) => {
     await fresh({ Sheet1: [[1, 2], [3, 4]] });
     // kind and place of each: cell of the corner, size in px

@@ -4,6 +4,8 @@
 import { Sheet, Workbook, Range, Cell, key, colName, colWidthChars, colHidden, charsToPx, rowHeightPx, mergeAt, inRange, normRange, Hyperlink, MAXC, MAXR, isError } from "./model";
 import { StyleResolver, CellStyle } from "./render-style";
 import { fontFamilyCss } from "./render-style";
+import { subtractRange } from "./sqref";
+import { hasList } from "./validation";
 import { Shape, Box, Corner, Placement, shapesOf, paintShape, paintPicture, pictureOf, cellPicture } from "./drawings";
 
 export type Hit =
@@ -15,6 +17,7 @@ export type Hit =
   | { type: "rowResize"; r: number }
   | { type: "fillHandle"; r: number; c: number }
   | { type: "filterBtn"; c: number; r: number }
+  | { type: "listBtn"; c: number; r: number }
   | { type: "object"; i: number; grip: Grip }
   | { type: "outside" };
 /** What of a picture is held: the picture itself, or one of the eight squares round it. */
@@ -30,6 +33,8 @@ export interface GridEvents {
   onFill(src: Range, dst: Range): void;
   onLink(hl: Hyperlink): void;
   onFilterButton(c: number, r: number, x: number, y: number): void;
+  /** The arrow of a cell with a drop-down list. */
+  onListButton(r: number, c: number): void;
   onMoveRange(src: Range, dst: Range, copy: boolean): void;
   /** Drag a column/row header to reorder: move block [from1..from2] to before index `before`. */
   onMoveHeader(axis: "row" | "col", from1: number, from2: number, before: number): void;
@@ -459,6 +464,10 @@ export class Grid {
       const b = this.filterBtnRect(cr.x, cr.y, cr.w, cr.h);
       if (px >= b.x - 2 && py >= b.y - 2 && px <= b.x + b.s && py <= b.y + b.s) return { type: "filterBtn", c, r };
     }
+    if (hasList(s, r, c) && !this.showFormulas) {
+      const cr = this.mergedRect(r, c), b = this.listBtnRect(cr.x, cr.y, cr.w, cr.h);
+      if (px >= b.x && py >= b.y && px <= b.x + b.s && py <= b.y + b.s) return { type: "listBtn", c, r };
+    }
     // fill handle?
     const sel = this.selection.ranges[0];
     const rr = this.rangeRect(sel);
@@ -706,6 +715,7 @@ export class Grid {
       }
       case "fillHandle": this.drag = { kind: "fill", start: { ...this.selection.active }, fillTarget: { ...this.selection.ranges[0] } }; e.preventDefault(); return;
       case "filterBtn": { const cr = this.cellRect(hit.r, hit.c); const br = this.canvas.getBoundingClientRect(); this.ev.onFilterButton(hit.c, hit.r, br.left + cr.x, br.top + cr.y + cr.h); return; }
+      case "listBtn": { const m = mergeAt(this.sheet(), hit.r, hit.c), r = m ? m.r1 : hit.r, c = m ? m.c1 : hit.c; e.preventDefault(); this.setActive(r, c); this.ev.onListButton(r, c); return; }
       case "cell": {
         if (ctrl && !shift) {
           const hl = this.hyperlinkAt(hit.r, hit.c);
@@ -765,7 +775,7 @@ export class Grid {
       else if (hit.type === "rowHeader") cursor = this.selectedRowSpan(hit.r) ? "grab" : "e-resize";
       else if (hit.type === "cell" && (e.ctrlKey || e.metaKey) && this.hyperlinkAt(hit.r, hit.c)) cursor = "pointer";
       else if (hit.type === "cell" && this.isSelected(hit.r, hit.c) && this.onSelectionBorder(e)) cursor = "move";
-      else if (hit.type === "filterBtn") cursor = "pointer";
+      else if (hit.type === "filterBtn" || hit.type === "listBtn") cursor = "pointer";
       this.canvas.style.cursor = cursor === "cell" ? "cell" : cursor;
       return;
     }
@@ -799,7 +809,7 @@ export class Grid {
       return;
     }
     const hit = this.hitAt(Math.max(HEADER_W * this.zoom + 1, Math.min(px, this.host.clientWidth - 1)), Math.max(HEADER_H * this.zoom + 1, Math.min(py, this.host.clientHeight - 1)));
-    if (hit.type !== "cell" && hit.type !== "fillHandle" && hit.type !== "filterBtn") return;
+    if (hit.type !== "cell" && hit.type !== "fillHandle" && hit.type !== "filterBtn" && hit.type !== "listBtn") return;
     const r = (hit as any).r as number, c = (hit as any).c as number;
     if (d.kind === "select") {
       const rg = this.expandToMerges(normRange(d.start, { r, c }));
@@ -1190,8 +1200,8 @@ export class Grid {
         if (!cell || ((cell.v === null || cell.v === "") && !(this.showFormulas && cell.f !== undefined))) continue;
         const w = this.colWidthPx(c); if (w <= 0) continue;
         const cs = this.styles.get(cell.s);
-        const b = cellBox(r, c);
-        this.drawText(r, c, cell, cs, b.x, b.y, b.w, b.h, overflowTargets);
+        const b = cellBox(r, c), arrow = s.rawBlocks.length && hasList(s, r, c) ? this.listBtnRect(b.x, b.y, b.w, b.h).s : 0;
+        this.drawText(r, c, cell, cs, b.x, b.y, arrow * 2 < b.w ? b.w - arrow : b.w, b.h, overflowTargets);
       }
     }
     // Pass 3: borders (after text so they are not covered)
@@ -1227,6 +1237,16 @@ export class Grid {
         this.drawFilterButton(b.x, b.y, b.s, this.filteredCols(c));
       }
     }
+    // arrows of drop-down lists
+    if (!this.showFormulas && s.rawBlocks.length) for (let r = ra; r <= rb; r++) for (let c = ca; c <= cb; c++) {
+      if (inMergeNotAnchor(r, c) || !hasList(s, r, c)) continue;
+      const b = cellBox(r, c), q = this.listBtnRect(b.x, b.y, b.w, b.h), cell = s.cells.get(key(r, c)), on = this.selection.active.r === r && this.selection.active.c === c;
+      if (q.s < 7 * z || (!on && b.w < 2 * q.s)) continue;
+      ctx.fillStyle = on ? this.colors.headerBg : this.styles.get(styleOf(r, c, cell)).fill || this.colors.paper; ctx.fillRect(q.x, q.y, q.s, q.s);
+      if (on) { ctx.strokeStyle = this.colors.frozenLine; ctx.lineWidth = 1; ctx.strokeRect(q.x + 0.5, q.y + 0.5, q.s - 1, q.s - 1); }
+      const w = q.s * 0.24, mx = q.x + q.s / 2, my = q.y + q.s / 2;
+      ctx.fillStyle = on ? this.colors.text : this.colors.frozenLine; ctx.beginPath(); ctx.moveTo(mx - w, my - w * 0.5); ctx.lineTo(mx + w, my - w * 0.5); ctx.lineTo(mx, my + w * 0.6); ctx.fill();
+    }
     // page break lines
     if (this.pageBreaks && !this.hidePageBreaks) {
       ctx.strokeStyle = this.colors.accent; ctx.setLineDash([6, 4]); ctx.lineWidth = 1;
@@ -1235,6 +1255,20 @@ export class Grid {
       ctx.setLineDash([]);
     }
   }
+
+  /** The arrow of a list: at the right end of the cell, on the line of its text. */
+  private listBtnRect(x: number, y: number, w: number, h: number): { x: number; y: number; s: number } {
+    const s = Math.max(0, Math.min(16 * this.zoom, h - 3, w - 2));
+    return { x: x + w - s - 1, y: y + h - s - 1.5, s };
+  }
+  /** A cell with those it is merged with, on the canvas. */
+  mergedRect(r: number, c: number): Box {
+    const m = mergeAt(this.sheet(), r, c), a = this.cellRect(m ? m.r1 : r, m ? m.c1 : c);
+    if (!m) return a;
+    const b = this.cellRect(m.r2, m.c2); return { x: a.x, y: a.y, w: b.x + b.w - a.x, h: b.y + b.h - a.y };
+  }
+  /** The same in the coordinates of the window. */
+  cellOnScreen(r: number, c: number): Box { const b = this.mergedRect(r, c), o = this.canvas.getBoundingClientRect(); return { ...b, x: o.left + b.x, y: o.top + b.y }; }
 
   /**
    * Where the filter button sits in a header cell (x/y = cell top-left, w/h = its size). The
@@ -1501,15 +1535,3 @@ export class Grid {
 
 function colIndexOf(name: string): number { let n = 0; for (let i = 0; i < name.length; i++) n = n * 26 + (name.charCodeAt(i) - 64); return n - 1; }
 
-/** `rg` with the cells of `rem` removed, as up to four non-overlapping rectangles. */
-function subtractRange(rg: Range, rem: Range): Range[] {
-  if (rem.r2 < rg.r1 || rem.r1 > rg.r2 || rem.c2 < rg.c1 || rem.c1 > rg.c2) return [{ ...rg }];
-  const ir1 = Math.max(rg.r1, rem.r1), ir2 = Math.min(rg.r2, rem.r2);
-  const ic1 = Math.max(rg.c1, rem.c1), ic2 = Math.min(rg.c2, rem.c2);
-  const out: Range[] = [];
-  if (rg.r1 < ir1) out.push({ r1: rg.r1, c1: rg.c1, r2: ir1 - 1, c2: rg.c2 });   // band above
-  if (rg.r2 > ir2) out.push({ r1: ir2 + 1, c1: rg.c1, r2: rg.r2, c2: rg.c2 });   // band below
-  if (rg.c1 < ic1) out.push({ r1: ir1, c1: rg.c1, r2: ir2, c2: ic1 - 1 });        // left of the hole
-  if (rg.c2 > ic2) out.push({ r1: ir1, c1: ic2 + 1, r2: ir2, c2: rg.c2 });        // right of the hole
-  return out;
-}

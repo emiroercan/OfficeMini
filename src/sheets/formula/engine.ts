@@ -326,6 +326,21 @@ export class Engine {
     if (!this.inRecalc) this.lookupIndex.clear();   // a standalone eval (editing/F9) starts fresh
     return this.settle(() => this.run(f, sheet, r, c), "*");
   }
+  /** Every value a formula gives, with the style of the cell each comes from: the choices of a drop-down list. */
+  evaluateList(f: string, sheet: Sheet, r: number, c: number): { v: Val; s: number }[] {
+    const ast = parseFormula(f), out: { v: Val; s: number }[] = [];
+    if (isErrObj(ast)) return out;
+    if (!this.inRecalc) this.lookupIndex.clear();
+    const rf = this.rangeNode(ast, sheet), sh = rf ? this.sheetByName(rf.sheet, sheet) : null;
+    if (rf && sh) {
+      for (let i = rf.r1; i <= Math.min(rf.r2, sh.maxRow); i++) for (let j = rf.c1; j <= Math.min(rf.c2, sh.maxCol); j++) out.push({ v: this.settle(() => this.cellValue(sh, i, j), "*"), s: sh.cells.get(key(i, j))?.s || 0 });
+      return out;
+    }
+    const v = this.settle(() => this.ev(ast, sheet, r, c), "*");
+    if (!isArr(v)) return [{ v: v as Val, s: 0 }];
+    for (let i = 0; i < Math.min(v.rows, 5000); i++) for (let j = 0; j < v.cols; j++) out.push({ v: this.settle(() => v.get(i, j), "*"), s: 0 });
+    return out;
+  }
   private run(f: string, sheet: Sheet, r: number, c: number, whole = false): Val {
     const ast = parseFormula(f);
     if (isErrObj(ast)) { this.foreign = true; return ast; }

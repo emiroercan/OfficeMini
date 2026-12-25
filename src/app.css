@@ -481,3 +481,24 @@ html[data-theme="dark"] .page-hf img { filter: brightness(.92); }
 .dialog .hint { margin-top: 8px; color: var(--ui-muted); font-size: 12px; }
 @media print { .om-math:hover { background: none; } }
 .dialog .reading-sample { margin-top: 12px; padding: 14px 16px; border-radius: 6px; border: 1px solid var(--ui-border); font: 15px/1.5 "Noto Serif", Georgia, serif; }
+
+/* ---- drop-down lists in cells, the box beside a cell, the rule dialog ---- */
+.cell-list { padding: 4px; }
+.cell-list input { width: 100%; font: inherit; padding: 5px 8px; margin-bottom: 4px; border: 1px solid var(--ui-border); border-radius: 6px; background: var(--ui-input); color: var(--ui-fg); outline: none; }
+.cell-list input.quiet { position: absolute; opacity: 0; pointer-events: none; height: 0; padding: 0; border: 0; }
+.cell-list .list { max-height: 264px; overflow: auto; }
+.cell-list .item { padding: 5px 10px; border-radius: 5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 460px; cursor: default; }
+.cell-list .item.current { font-weight: 600; }
+.cell-list .item.active { background: var(--ui-hover); }
+.cell-list .none { padding: 5px 10px; color: var(--ui-muted); }
+.cell-tip { position: fixed; z-index: 60; max-width: 280px; padding: 7px 10px; border-radius: 6px; background: #fff8dc; color: #3c4043; border: 1px solid #e6d9a0; box-shadow: 0 2px 8px rgba(0,0,0,.18); font-size: 12.5px; line-height: 1.4; white-space: pre-wrap; overflow-wrap: anywhere; pointer-events: none; }
+.cell-tip b { display: block; }
+[data-theme="dark"] .cell-tip { background: #3a372b; color: #e8e6df; border-color: #5a5540; }
+.rule-dialog { display: flex; flex-direction: column; gap: 10px; }
+.rule-row { display: grid; grid-template-columns: 110px 1fr; align-items: start; gap: 10px; }
+.rule-row[hidden] { display: none; }
+.rule-row > label { color: var(--ui-muted); padding-top: 6px; }
+.rule-field { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.rule-field > :is(input, textarea) { flex: 1; min-width: 0; }
+.rule-field [hidden] { display: none; }
+.rule-field textarea { font: inherit; padding: 6px 8px; border: 1px solid var(--ui-border); border-radius: 6px; background: var(--ui-input); color: var(--ui-fg); resize: vertical; }
