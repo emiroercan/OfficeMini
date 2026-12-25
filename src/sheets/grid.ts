@@ -7,6 +7,7 @@ import { fontFamilyCss } from "./render-style";
 import { subtractRange } from "./sqref";
 import { hasList } from "./validation";
 import { CondFormats, iconOf } from "./condformat";
+import { notesOf } from "./notes";
 import { Shape, Box, Corner, Placement, shapesOf, paintShape, paintPicture, pictureOf, cellPicture } from "./drawings";
 
 export type Hit =
@@ -36,6 +37,8 @@ export interface GridEvents {
   onFilterButton(c: number, r: number, x: number, y: number): void;
   /** The arrow of a cell with a drop-down list. */
   onListButton(r: number, c: number): void;
+  /** The mouse came over another cell, or (null) left the cells. */
+  onHover(at: { r: number; c: number } | null): void;
   onMoveRange(src: Range, dst: Range, copy: boolean): void;
   /** Drag a column/row header to reorder: move block [from1..from2] to before index `before`. */
   onMoveHeader(axis: "row" | "col", from1: number, from2: number, before: number): void;
@@ -125,6 +128,7 @@ export class Grid {
     this.resizeObserver.observe(host);
     this.canvas.addEventListener("mousedown", (e) => this.onMouseDown(e));
     this.canvas.addEventListener("mousemove", (e) => this.onMouseMove(e));
+    this.canvas.addEventListener("mouseleave", () => this.hover(null));
     this.canvas.addEventListener("dblclick", (e) => this.onDblClick(e));
     this.canvas.addEventListener("contextmenu", (e) => { e.preventDefault(); const hit = this.hitTest(e); if (hit.type === "cell" && !this.isSelected(hit.r, hit.c)) { this.setActive(hit.r, hit.c); } this.ev.onContextMenu(e, hit); });
     window.addEventListener("mouseup", (e) => this.onMouseUp(e));
@@ -761,6 +765,11 @@ export class Grid {
     return inside && (nearX || nearY) && (rr.w > 12 || rr.h > 12);
   }
 
+  private over = "";
+  private hover(at: { r: number; c: number } | null) {
+    const m = at && mergeAt(this.sheet(), at.r, at.c); if (m) at = { r: m.r1, c: m.c1 };
+    const k = at ? at.r + "," + at.c : ""; if (k !== this.over) { this.over = k; this.ev.onHover(at); }
+  }
   private onMouseMove(e: MouseEvent) {
     const rect = this.canvas.getBoundingClientRect();
     const px = e.clientX - rect.left, py = e.clientY - rect.top;
@@ -778,6 +787,7 @@ export class Grid {
       else if (hit.type === "cell" && this.isSelected(hit.r, hit.c) && this.onSelectionBorder(e)) cursor = "move";
       else if (hit.type === "filterBtn" || hit.type === "listBtn") cursor = "pointer";
       this.canvas.style.cursor = cursor === "cell" ? "cell" : cursor;
+      this.hover("r" in hit && "c" in hit && hit.type !== "filterBtn" ? { r: hit.r!, c: hit.c! } : null);
       return;
     }
     const d = this.drag;
@@ -1243,6 +1253,13 @@ export class Grid {
         const b = this.filterBtnRect(ox + this.colStart(c), oy + this.rowStart(r), this.colWidthPx(c), this.rowHeightPxZ(r));
         this.drawFilterButton(b.x, b.y, b.s, this.filteredCols(c));
       }
+    }
+    // cells with a note have a coloured corner
+    for (const n of notesOf(this.wb, s).values()) {
+      if (n.r > rb || n.c > cb) continue;
+      const m = mergeAt(s, n.r, n.c); if ((m ? m.r2 : n.r) < ra || (m ? m.c2 : n.c) < ca) continue;
+      const b = cellBox(n.r, n.c), q = Math.min(7 * z, b.w, b.h); if (q <= 0) continue;
+      ctx.fillStyle = "#e8710a"; ctx.beginPath(); ctx.moveTo(b.x + b.w - q, b.y); ctx.lineTo(b.x + b.w + 0.5, b.y); ctx.lineTo(b.x + b.w + 0.5, b.y + q); ctx.fill();
     }
     // arrows of drop-down lists
     if (!this.showFormulas && s.rawBlocks.length) for (let r = ra; r <= rb; r++) for (let c = ca; c <= cb; c++) {

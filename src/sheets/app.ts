@@ -28,6 +28,7 @@ import { Rule, ListItem, ruleAt, hasList, listItems, sameItem, accepts, setRule 
 import { showChoices, refuse, ruleDialog, cellTip } from "./validation-ui";
 import { CondFormats, addCondRule, removeCondRule, clearCondRules } from "./condformat";
 import { condDialog } from "./condformat-ui";
+import { notesOf, setNote } from "./notes";
 import { pivotDialog, computePivot, pivotDefs, PivotDef } from "./pivot";
 import { setDarkMode } from "../docx/props";
 import { el, showMenu, MenuItem, tooltip, closeAllPopups, icon, showPopup } from "../ui/widgets";
@@ -574,6 +575,7 @@ const gridEvents: GridEvents = {
   onLink(hl) { openLink(hl); },
   onFilterButton(c, r, x, y) { filterPopup(c, r, x, y); },
   onListButton(r, c) { openList(r, c); },
+  onHover(at) { noteHover(at); },
   onMoveRange(src, dst, copy) { moveRange(src, dst, copy); },
   onMoveHeader(axis, from1, from2, before) { moveHeader(axis, from1, from2, before); },
   onPlaceObject(i, p) { pictures.place(i, p, "Move or resize"); },
@@ -718,6 +720,9 @@ const editorHost = {
 
 function pushEntry(e: Entry, before: SelSnapshot) { e.before = before; e.after = selSnapshot(); app.history.push(e); }
 
+/** Make a change that is ready as a step to undo: pictures, notes. */
+function applyEntry(make: () => Entry) { const before = selSnapshot(); pushEntry(make(), before); grid().invalidate(); setDirty(true); updateToolbarState(); }
+
 function applyChanges(changes: CellChange[], label: string) {
   if (!changes.length) return;
   const before = selSnapshot();
@@ -797,6 +802,35 @@ function validationDialog() {
   const s = sheet(), ranges = grid().selection.ranges.map((r) => ({ ...r })), { r, c } = grid().selection.active;
   ruleDialog(ranges, ruleAt(s, r, c), (rule) => { layout(rule ? "Allowed values" : "Remove rule", () => setRule(s, ranges, rule)); focusGrid(); }, flash);
 }
+let noteTimer = 0;
+/** The note of the cell under the mouse, after it rests there for a moment. */
+function noteHover(at: { r: number; c: number } | null) {
+  clearTimeout(noteTimer);
+  const s = sheet(), n = at && !document.querySelector(".popup, .dialog") ? notesOf(wb(), s).get(key(at.r, at.c)) : null;
+  if (!n) { updateCellTip(); return; }
+  noteTimer = window.setTimeout(() => { if (sheet() === s) cellTip(grid().cellOnScreen(n.r, n.c), n.author, n.text); }, 180);
+}
+/** Write the note of the active cell, or change it. It is kept when the box closes. */
+function editNote() {
+  const s = sheet(), g = grid(), { r, c } = g.selection.active, old = notesOf(wb(), s).get(key(r, c)), b = g.cellOnScreen(r, c);
+  if (old?.thread) { flash("This is a conversation from Excel: it can be read and deleted here, not changed"); return; }
+  if (app.editor?.active) app.editor.finish(null, false);
+  g.ensureVisible(r, c); clearTimeout(noteTimer); cellTip(null);
+  const text = el("textarea", { rows: "5", placeholder: "Note", "aria-label": "Note on " + cellRef(r, c) }); text.value = old?.text || "";
+  let gone = false;
+  showPopup({ x: b.x + b.w + 6, y: b.y }, (popup, close) => {
+    popup.classList.add("note-box"); popup.append(text);
+    if (old) { const del = el("button", { type: "button", class: "note-del" }, "Delete note"); del.addEventListener("click", () => { gone = true; close(); deleteNote(); }); popup.append(del); }
+    text.addEventListener("keydown", (e) => { e.stopPropagation(); if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); close(); } });
+    setTimeout(() => { text.focus(); text.setSelectionRange(text.value.length, text.value.length); }, 0);
+  }, { onClose() {
+    const v = text.value.replace(/\s+$/, "");
+    if (!gone && wb().sheets.includes(s) && v !== (old?.text || "")) applyEntry(() => setNote(wb(), s, r, c, v || null));
+    focusGrid();
+  } });
+}
+function deleteNote() { const { r, c } = grid().selection.active; if (notesOf(wb(), sheet()).has(key(r, c))) applyEntry(() => setNote(wb(), sheet(), r, c, null)); }
+
 function condFormatDialog() {
   const s = sheet(), ranges = grid().selection.ranges.map((r) => ({ ...r }));
   condDialog({
@@ -815,7 +849,7 @@ function updateCellTip() {
 /** Pictures, shapes and charts over the cells. */
 const pictures = pictureTools({
   wb, sheet, grid, flash, mod: MOD,
-  apply(entry) { const before = selSnapshot(); pushEntry(entry(), before); grid().invalidate(); setDirty(true); updateToolbarState(); },
+  apply: applyEntry,
 });
 
 function undo() {
@@ -2275,6 +2309,7 @@ function showContextMenu(e: MouseEvent, hit: Hit) {
     { label: merged ? "Unmerge cells" : "Merge cells", action: () => toggleMerge() },
     { label: "Freeze", submenu: freezeMenu() },
     { label: "Number format", submenu: numberFormatMenu() },
+    ...(notesOf(wb(), sheet()).has(key(grid().selection.active.r, grid().selection.active.c)) ? [{ label: "Edit note", key: "Shift+F2", action: () => editNote() }, { label: "Delete note", action: () => deleteNote() }] : [{ label: "Add note", key: "Shift+F2", action: () => editNote() }]),
     { label: "Conditional formatting…", action: () => condFormatDialog() },
     { label: "Drop-down list and allowed values…", action: () => validationDialog() },
     { sep: true },
@@ -2356,6 +2391,7 @@ function buildMenubar() {
         { label: "Sheet", key: "Shift+F11", action: () => addSheet() },
         { label: "Picture…", action: () => { void pictures.insertFromFile(); } },
         { label: "Link…", key: `${MOD}+K`, action: () => insertLink() },
+        { label: "Note", key: "Shift+F2", action: () => editNote() },
         { label: "Function", submenu: ["SUM", "AVERAGE", "COUNT", "MAX", "MIN", "IF", "XLOOKUP", "VLOOKUP", "CONCAT", "LEFT", "RIGHT", "TEXT", "TODAY", "SUMIF", "COUNTIF"].map((f) => ({ label: f, action: () => insertFunction(f) })) },
         { sep: true },
         { label: "Pivot table…", action: () => createPivot() },
@@ -2787,6 +2823,7 @@ function installGlobalKeys() {
       beginEdit(null, false);
       return;
     }
+    if (k === "F2" && shift) { prevent(); editNote(); return; }
     if (k === "F2") { prevent(); beginEdit(null, false); return; }
     if (k === "Escape") { prevent(); closeAllPopups(); if (app.findbar?.visible) app.findbar.hide(); g.clipRange = null; cancelCut(); g.setActive(g.selection.active.r, g.selection.active.c); return; }
     if (k === "Delete" || (k === "Backspace" && !mod)) { prevent(); clearSelection("contents"); return; }

@@ -10,6 +10,7 @@ import { Engine } from "../src/sheets/formula/engine";
 import { key } from "../src/sheets/model";
 import { fml, put, val } from "./util";
 import { addPicture, cellPicture, drawingPart, placeShape, removeShape, shapesOf } from "../src/sheets/drawings";
+import { notesOf, setNote } from "../src/sheets/notes";
 
 const SS = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"';
 const RT = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
@@ -280,5 +281,40 @@ describe("pictures", () => {
     const { pkg, wb: again } = save(wb);
     expect(again.sheets.map((x) => shapesOf(again, x).map((y) => y.media))).toEqual([[], ["xl/media/image1.png"]]);
     expect(pkg.has("xl/media/image1.png")).toBe(true); expect(drawingPart(again, again.sheets[0])).not.toBe(drawingPart(again, again.sheets[1]));
+  });
+});
+
+describe("notes on cells", () => {
+  const show = (wb: ReturnType<typeof blankWorkbook>, i = 0) => Array.from(notesOf(wb, wb.sheets[i]).values(), (n) => `${n.r},${n.c} ${n.author}|${n.text}`);
+  test("written, changed, moved with the rows, saved, taken back", () => {
+    const wb = blankWorkbook(), s = wb.sheets[0], steps = [setNote(wb, s, 4, 1, "a & b\nc"), setNote(wb, s, 1, 0, "first"), setNote(wb, s, 4, 1, "changed")];
+    expect(show(wb)).toEqual(["1,0 |first", "4,1 |changed"]);
+    const row = structuralEntry(wb, 0, "Insert", () => insertDelete(wb, 0, "row", 2, 1), true);
+    expect(show(wb)).toEqual(["1,0 |first", "5,1 |changed"]);
+    const { pkg, wb: again } = save(wb);
+    expect(show(again)).toEqual(["1,0 |first", "5,1 |changed"]);
+    expect(pkg.text(again.sheets[0].part)).toMatch(/<legacyDrawing [^>]*r:id="rId2"\/>/);
+    const box = pkg.text("xl/drawings/vmlDrawing1.vml")!; expect([box.match(/<v:shape /g)!.length, /<x:Row>5<\/x:Row>/.test(box), /<x:Row>4<\/x:Row>/.test(box)]).toEqual([2, true, false]);
+    expect(pkg.text("[Content_Types].xml")).toMatch(/Extension="vml"[\s\S]*comments1.xml/);
+    row.undo(); for (const e of [...steps].reverse()) e.undo(); expect(show(wb)).toEqual([]);
+    for (const e of steps.slice(0, 2)) e.redo(); expect(show(wb)).toEqual(["1,0 |first", "4,1 |a & b\nc"]);
+    setNote(wb, s, 1, 0, null); const copy = duplicateSheet(wb, 0, "Copy"); void copy; expect([show(wb), show(wb, 1)]).toEqual([["4,1 |a & b\nc"], ["4,1 |a & b\nc"]]);
+    expect(show(save(wb).wb, 1)).toEqual(["4,1 |a & b\nc"]);
+  });
+  test("those of Excel, with who wrote them, and conversations", () => {
+    const T = "http://schemas.microsoft.com/office/spreadsheetml/2018/threadedcomments", NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    const wb = loadXlsx(make({ sheets: [{ name: "S", xml: '<sheetData/><legacyDrawing r:id="rId9"/>' }], extra: {
+      "xl/worksheets/_rels/sheet1.xml.rels": `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${RT}/comments" Target="../comments1.xml"/><Relationship Id="rId2" Type="http://schemas.microsoft.com/office/2017/10/relationships/threadedComment" Target="../threadedComments/threadedComment1.xml"/><Relationship Id="rId9" Type="${RT}/vmlDrawing" Target="../drawings/vmlDrawing1.vml"/></Relationships>`,
+      "xl/comments1.xml": `<comments xmlns="${NS}"><authors><author>Ada</author><author>tc={1}</author></authors><commentList><comment ref="A1" authorId="0"><text><r><rPr><b/></rPr><t>Ada:</t></r><r><t xml:space="preserve">\nlook here</t></r></text></comment><comment ref="B2" authorId="1"><text><t>[Threaded comment]</t></text></comment></commentList></comments>`,
+      "xl/threadedComments/threadedComment1.xml": `<ThreadedComments xmlns="${T}"><threadedComment ref="B2" personId="{p}" id="{1}"><text>why?</text></threadedComment><threadedComment ref="B2" personId="{q}" id="{2}" parentId="{1}"><text>so</text></threadedComment></ThreadedComments>`,
+      "xl/persons/person.xml": `<personList xmlns="${T}"><person displayName="Ada" id="{p}"/><person displayName="Bo" id="{q}"/></personList>`,
+      "xl/drawings/vmlDrawing1.vml": '<xml xmlns:v="v" xmlns:x="x"><v:shape id="_x0000_s1025"><x:ClientData ObjectType="Note"><x:Row>0</x:Row><x:Column>0</x:Column></x:ClientData></v:shape><v:shape id="_x0000_s1026"><x:ClientData ObjectType="Note"><x:Row>1</x:Row><x:Column>1</x:Column></x:ClientData></v:shape></xml>',
+    } }), null), s = wb.sheets[0];
+    expect(show(wb)).toEqual(["0,0 Ada|look here", "1,1 |Ada: why?\nBo: so"]);
+    setNote(wb, s, 1, 1, null); setNote(wb, s, 0, 0, "seen");
+    const { pkg, wb: again } = save(wb);
+    expect(show(again)).toEqual(["0,0 Ada|seen"]);
+    expect(pkg.text("xl/threadedComments/threadedComment1.xml")).not.toContain("<threadedComment ");
+    expect(pkg.text("xl/drawings/vmlDrawing1.vml")!.match(/_s\d+/g)).toEqual(["_s1025"]);
   });
 });

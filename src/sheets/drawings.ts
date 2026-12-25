@@ -173,14 +173,14 @@ export function sized(l: Loaded, w: number): { src: CanvasImageSource; w: number
 // ---- changing -----------------------------------------------------------------------
 
 /** Undo for parts of the package: only those that differ are put back. */
-function partsEntry(wb: Workbook, label: string, mutate: () => void): Entry {
+export function partsEntry(wb: Workbook, label: string, mutate: () => void): Entry {
   const before = new Map(wb.pkg.parts); mutate(); const after = new Map(wb.pkg.parts);
   const names = new Set([...before.keys(), ...after.keys()].filter((n) => before.get(n) !== after.get(n)));
   const go = (to: Map<string, Uint8Array>) => { for (const n of names) { const b = to.get(n); if (b) wb.pkg.parts.set(n, b); else wb.pkg.parts.delete(n); } };
   return { label, undo() { go(before); }, redo() { go(after); } };
 }
 
-const free = (taken: (n: string) => boolean, name: (i: number) => string) => { let i = 1; while (taken(name(i))) i++; return name(i); };
+export const free = (taken: (n: string) => boolean, name: (i: number) => string) => { let i = 1; while (taken(name(i))) i++; return name(i); };
 export function addContentType(pkg: Package, what: "Default" | "Override", key: string, type: string) {
   const part = "[Content_Types].xml", at = what === "Default" ? `Extension="${key}"` : `PartName="/${key}"`;
   const ct = pkg.text(part) || XML + '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>';

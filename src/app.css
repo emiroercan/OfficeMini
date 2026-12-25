@@ -520,3 +520,12 @@ html[data-theme="dark"] .page-hf img { filter: brightness(.92); }
 .cond-own input { width: 26px; height: 24px; padding: 0; border: 0; background: none; }
 .dialog .cond-item .cond-del { padding: 0; min-width: 0; border: 0; background: none; color: var(--ui-muted); border-radius: 5px; width: 24px; height: 24px; cursor: pointer; }
 .dialog .cond-item .cond-del:hover { background: var(--ui-hover); color: var(--ui-fg); }
+
+/* ---- the note of a cell ---- */
+.note-box { padding: 8px; background: #fff8dc; border-color: #e6d9a0; }
+.note-box textarea { display: block; width: 220px; min-height: 84px; font: inherit; line-height: 1.4; padding: 4px; border: 0; outline: none; background: transparent; color: #3c4043; resize: both; }
+.note-box .note-del { font: inherit; font-size: 12px; border: 0; background: none; color: #a04a00; padding: 4px; cursor: pointer; }
+.note-box .note-del:hover { text-decoration: underline; }
+[data-theme="dark"] .note-box { background: #3a372b; border-color: #5a5540; }
+[data-theme="dark"] .note-box textarea { color: #e8e6df; }
+[data-theme="dark"] .note-box .note-del { color: #f0b070; }

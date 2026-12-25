@@ -9,6 +9,7 @@ import { Engine } from "./formula/engine";
 import { decodeText } from "./xlsx-read";
 import { relsPartOf, sheetParts, syncTables } from "./blocks";
 import { linkDrawing } from "./drawings";
+import { linkNotes } from "./notes";
 
 const XML = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n';
 const NS_SS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
@@ -355,7 +356,7 @@ export function writeXlsx(wb: Workbook, ext?: string): Uint8Array {
       ensureContentType(pkg, sheet.part, CT_SHEET);
     }
     sheet.view.tabSelected = i === wb.active;
-    linkDrawing(wb, sheet);
+    linkDrawing(wb, sheet); linkNotes(wb, sheet);
     if (sheet.dirty) linkRels(pkg, sheet);
     else selectTab(pkg, sheet.part, i === wb.active);
     if (sheet.dirty || isNew) { pkg.setText(sheet.part, sheetXml(sheet, wb, sst)); sheet.dirty = false; }

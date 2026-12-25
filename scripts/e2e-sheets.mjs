@@ -3,19 +3,29 @@
 // cell editor, menus and undo, which the unit tests (npm test) cannot see.
 //
 //   npm run test:sheets          (OM_CHROME = path to chrome, OM_HEADED=1 to watch)
+//
+// The cases do not depend on each other: two browsers share them. A name (or part of one) as the
+// argument runs only the cases that have it.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { createServer } from "vite";
 import { launch, targets, connect, attach, sleep } from "./cdp.mjs";
 
 const exe = [process.env.OM_CHROME, "C:/Program Files/Google/Chrome/Application/chrome.exe", path.join(process.env.LOCALAPPDATA || "/nonexistent", "Google/Chrome/Application/chrome.exe"),
   "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/usr/bin/google-chrome"].find((p) => p && fs.existsSync(p));
 if (!exe) { console.error("Chrome not found; set OM_CHROME"); process.exit(2); }
-const WEB = 1434, PORT = 9234;
-const server = await createServer({ mode: "web", logLevel: "error", cacheDir: path.join(os.tmpdir(), "officemini-e2e-sheets-vite"), server: { port: WEB, host: "127.0.0.1", hmr: false } });
+const only = process.argv[2], PART = process.env.OM_PART;
+if (!only && PART === undefined) {
+  const codes = await Promise.all([0, 1].map((n) => new Promise((done) => spawn(process.execPath, [fileURLToPath(import.meta.url)], { stdio: "inherit", windowsHide: true, env: { ...process.env, OM_PART: String(n) } }).on("exit", (c) => done(c ?? 1)))));
+  process.exit(Math.max(...codes));
+}
+const part = Number(PART || 0), WEB = 1434 + part * 10, PORT = 9234 + part * 10, own = part ? "-" + part : "";
+const server = await createServer({ mode: "web", logLevel: "error", cacheDir: path.join(os.tmpdir(), "officemini-e2e-sheets-vite" + own), server: { port: WEB, host: "127.0.0.1", hmr: false } });
 await server.listen();
-const b = await launch({ exe, port: PORT, profile: path.join(os.tmpdir(), "officemini-e2e-sheets"), url: "about:blank" });
+const b = await launch({ exe, port: PORT, profile: path.join(os.tmpdir(), "officemini-e2e-sheets" + own), url: "about:blank" });
 const cdp = connect(b.version.webSocketDebuggerUrl);
 await cdp.ready;
 const page = await attach(cdp, (await targets(PORT)).find((t) => t.type === "page").id);
@@ -89,9 +99,11 @@ async function fresh(sheets, locale = "tr") {
 const undo = async (n = 1) => { for (let i = 0; i < n; i++) await press("z", "ctrl"); await sleep(40); };
 
 let failed = 0, passed = 0;
-const only = process.argv[2];
+let turn = 0;
 async function check(name, f) {
   if (only && !name.includes(only)) return;
+  // The clipboard belongs to the computer: what uses it stays in one browser.
+  if (!only && PART !== undefined && (/cop(y|ied)|paste/.test(name) ? 0 : turn++ % 3 ? 1 : 0) !== part) return;
   const before = errors.length;
   try {
     await f((got, want, what = "") => { if (JSON.stringify(got) !== JSON.stringify(want)) throw new Error(`${what} got ${JSON.stringify(got)}, wanted ${JSON.stringify(want)}`); });
@@ -255,6 +267,15 @@ try {
     await select("A2"); await type("41"); await press("Enter"); await sleep(40); eq(await looks(), ["FFC7CE", "FFC7CE", "FFC7CE"], "follows the value");
     await press("z", "ctrl"); await press("z", "ctrl"); await sleep(40); eq(await looks(), [null, null, null], "undone"); await press("y", "ctrl"); await sleep(40); eq(await looks(), [null, "FFC7CE", "FFC7CE"], "again");
     await openDialog(); await js(() => document.querySelector(".cond-del").click()); await sleep(40); eq(await js(() => document.querySelector(".cond-list").textContent), "This sheet has no rules yet.", "removed"); await button("Close"); eq(await looks(), [null, null, null], "gone");
+  });
+  await check("notes: written with the keyboard, shown under the mouse, deleted, undone", async (eq) => {
+    const notes = () => js(async () => { const N = await import("/src/sheets/notes.ts"); return [...N.notesOf(om.wb(), om.sheet()).values()].map((n) => n.text); }), tip = () => js(() => document.querySelector(".cell-tip")?.textContent || null);
+    const over = async (ref) => { await mouse("mouseMoved", ...(await at(ref)), { buttons: 0, button: "none" }); await sleep(260); };
+    await fresh({ Sheet1: [["a", "b"]] });
+    await select("B1"); await press("F2", "shift"); await sleep(60); await type("ask"); await press("Enter"); await type("again"); await press("Escape"); await sleep(60);
+    eq([await notes(), await get("B1")], [["ask\nagain"], ["b"]], "written"); await type("x"); await press("Enter"); eq(await get("B1"), ["x"], "the keys go to the cells again");
+    await over("B1"); eq(await tip(), "ask\nagain", "shown"); await over("A1"); eq(await tip(), null, "hidden");
+    await rightClick(await at("B1")); await menu("Delete note"); await sleep(60); eq(await notes(), [], "deleted"); await press("z", "ctrl"); await sleep(60); eq(await notes(), ["ask\nagain"], "undone");
   });
   await check("pictures: put in, dragged, resized, copied, deleted, undone, saved", async (eq) => {
     await fresh({ Sheet1: [[1, 2], [3, 4]] });
