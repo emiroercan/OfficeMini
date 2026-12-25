@@ -85,8 +85,8 @@ These are why people use it, and the web build does not get to trade them away.
 
 1. Firefox/Safari: read-only fallback, or refuse with an explanation?
 2. Is `Ctrl+W`/tab-close worth a "you have unsaved changes" `beforeunload` prompt? The browser
-   only allows a generic one, and the desktop app's Alt+F4 behaviour (write a copy, close, 5s
-   cancel) is not reproducible in a tab. **Provisionally yes**: the extension build turns it on
+   only allows a generic one, and the desktop app's way of closing (write a recovery copy,
+   close without asking) is not reproducible in a tab. **Provisionally yes**: the extension build turns it on
    (`F.warnOnClose`), because a document opened from a link has no file to fall back on. It is
    one `__WEB_BUILD__` guard in each editor if that turns out to be the wrong call.
 3. ~~Extension or PWA first?~~ **Answered: the extension**, and it is built. The PWA is still

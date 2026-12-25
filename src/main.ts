@@ -1249,21 +1249,11 @@ const actions: ContextActions = {
   toggleSource: () => { toggleSourceView(); },
 };
 
-/**
- * Alt+F4 just closes - reliably, with no prompt and no countdown. A recovery copy of the unsaved
- * document is written on the way out: the window stays until it is on the disk, at most 1.5 s.
- * The window's X, the menu and Ctrl+W still ask, since those are deliberate closes.
- */
-async function requestClose(): Promise<boolean> {
-  if (!app.dirty) return true;
-  if (!F.isTauri || app.settings.autosave === false || !F.closeWasAltF4()) return confirmDiscard();
-  await copyBeforeClose(writeRecoveryCopy);
-  return true;
-}
+/** Closing never asks: unsaved work is kept as a recovery copy, which is offered when the file is opened again. */
+async function leaving() { if (app.dirty) await copyBeforeClose(writeRecoveryCopy); }
 
-async function closeWindowRequest() {
-  if (await requestClose()) F.closeWindow();
-}
+/** Close from the menu or the keyboard. In a browser, where there may be no copy, it asks first. */
+async function closeWindowRequest() { if (F.isTauri || await confirmDiscard()) F.closeWindow(); }
 
 // ---------------------------------------------------------------------------
 // Menu bar
@@ -1653,7 +1643,7 @@ async function boot() {
   // Quiet update check a few seconds after start (never blocks opening a document).
   if (app.settings.autoUpdate !== false) setTimeout(() => { checkForUpdates(false); }, 8000);
 
-  F.onCloseRequested(requestClose);
+  F.onCloseRequested(leaving);
   if (__WEB_BUILD__) F.warnOnClose(() => app.dirty);
   F.onFileDrop((paths) => {
     const isImage = (p: string) => ["png", "jpg", "jpeg", "gif", "bmp", "webp", "svg"].includes(F.extname(p));

@@ -323,19 +323,11 @@ async function confirmDiscard(): Promise<boolean> {
   });
 }
 
-/**
- * Alt+F4 just closes - reliably, with no prompt and no countdown. A recovery copy is written on
- * the way out, which takes a moment but never more than a second and a half, so the work can be
- * recovered. The window's X, the menu and Ctrl+W still ask, since those are deliberate closes.
- */
-async function requestClose(): Promise<boolean> {
-  if (!app.dirty) return true;
-  if (!F.isTauri || app.settings.autosave === false || !F.closeWasAltF4()) return confirmDiscard();
-  await copyBeforeClose(writeRecoveryCopy);
-  return true;
-}
+/** Closing never asks: unsaved work is kept as a recovery copy, which is offered when the file is opened again. */
+async function leaving() { if (app.dirty) await copyBeforeClose(writeRecoveryCopy); }
 
-async function closeWindowRequest() { if (await requestClose()) F.closeWindow(); }
+/** Close from the menu or the keyboard. In a browser, where there may be no copy, it asks first. */
+async function closeWindowRequest() { if (F.isTauri || await confirmDiscard()) F.closeWindow(); }
 
 function addRecent(path: string) {
   if (__WEB_BUILD__ && F.isRemote(path)) return;   // a link, not a file: Recent cannot reopen it
@@ -2848,7 +2840,7 @@ async function boot() {
   claimRecovery(() => app.recoveryId);
   onBeforeUpdate(async () => { if (app.editor?.active) app.editor.finish(null, true); if (app.dirty) await writeRecoveryCopy(); });
   if (app.settings.autoUpdate !== false) setTimeout(() => { checkForUpdates(false); }, 8000);
-  F.onCloseRequested(requestClose);
+  F.onCloseRequested(leaving);
   if (__WEB_BUILD__) F.warnOnClose(() => app.dirty);
   F.onFileDrop((paths) => openPaths(paths), (over) => $("workspace").classList.toggle("drop-target", over));
   (window as any).om = { app, openPath, save, writeTo, wb: () => app.wb, grid: () => app.grid, sheet, applyChanges, setZoom, setTheme, setLocaleId, loadXlsx, writeXlsx };

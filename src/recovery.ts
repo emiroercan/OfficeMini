@@ -29,8 +29,9 @@ export async function recoveriesInUse(): Promise<Set<string>> {
 }
 
 /**
- * Alt+F4 closes without asking, so the work goes into a recovery copy on the way out. The window has
- * to stay until the copy is on the disk (a few milliseconds), but never longer than `most`.
+ * A window closes without asking, so unsaved work goes into a recovery copy on the way out; it is offered
+ * when the file is opened again. The window has to stay until the copy is on the disk (a few
+ * milliseconds), but never longer than `most`.
  */
 export async function copyBeforeClose(write: () => Promise<void>, most = 1500): Promise<void> {
   const copy = write().catch((e) => console.warn("close copy failed", e));

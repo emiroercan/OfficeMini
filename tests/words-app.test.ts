@@ -23,7 +23,7 @@ vi.mock("../src/files", async (original) => {
     recoveryDir: async () => REC,
     listFiles: async (d: string) => Array.from(disk.keys()).filter((p) => p.startsWith(d + "\\")).map((p) => ({ name: p.slice(d.length + 1), path: p, size: 1, mtime: 0 })),
     openInNewWindow: async (p?: string) => { windows.push(p); }, saveDialog: async () => saveAsTo, showMessage: async (m: string) => { messages.push(m); },
-    cliArgs: async () => args, takePendingOpens: async () => [], onBackendEvent: async () => {}, onCloseRequested: async (ask: () => Promise<boolean>) => { closing = ask; }, closeWasAltF4: () => true, onFileDrop: async () => {}, showWindow: async () => {}, setWindowTitle: async () => {},
+    cliArgs: async () => args, takePendingOpens: async () => [], onBackendEvent: async () => {}, onCloseRequested: async (leaving: () => Promise<void>) => { closing = leaving; }, onFileDrop: async () => {}, showWindow: async () => {}, setWindowTitle: async () => {},
     cssPxPerInch: async () => null, loadSettings: async () => ({}), saveSettings: async () => {}, appWindow: async () => null, setAppMenu: async () => {},
   };
 });
@@ -245,11 +245,11 @@ describe("recovery copies", () => {
     expect(disk.get("C:\\d\\" + ref)).toEqual(Uint8Array.from([7, 7]));
     expect(recovered()).toEqual([]);
   });
-  it("Alt+F4 closes without a question, but not before the copy is on the disk", async () => {
+  it("the window closes without a question, but not before the copy is on the disk", async () => {
     type("work");
     let go = () => {}; const slow = new Promise<void>((r) => { go = r; });
     onWrite = () => slow;
-    let closed = false; const asked = closing().then((ok) => { closed = ok; });
+    let closed = false; const asked = closing().then(() => { closed = true; });
     await new Promise((r) => setTimeout(r, 30));
     expect(closed).toBe(false);
     go(); await asked;

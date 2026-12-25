@@ -246,7 +246,8 @@ fn open_external(url: String) -> Result<(), String> {
 fn harden_webview(win: &tauri::WebviewWindow) {
     use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings3;
     use windows::core::Interface;
-    let _ = win.with_webview(|webview| unsafe {
+    let handle = win.clone();
+    let _ = win.with_webview(move |webview| unsafe {
         let core = match webview.controller().CoreWebView2() {
             Ok(c) => c,
             Err(_) => return,
@@ -260,6 +261,91 @@ fn harden_webview(win: &tauri::WebviewWindow) {
         if let Ok(s3) = settings.cast::<ICoreWebView2Settings3>() {
             let _ = s3.SetAreBrowserAcceleratorKeysEnabled(false);
         }
+        close_without_the_page(&webview.controller(), &core, &handle);
+    });
+}
+
+/// The window's X and Alt+F4 both go through the page. When its script hangs, neither would do
+/// anything and the window could not be closed at all. So Alt+F4 is taken here, before the page gets
+/// it, and when the page stops answering the user is asked whether to close it.
+#[cfg(windows)]
+unsafe fn close_without_the_page(
+    controller: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller,
+    core: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2,
+    win: &tauri::WebviewWindow,
+) {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+    use webview2_com::Microsoft::Web::WebView2::Win32::*;
+    use webview2_com::{AcceleratorKeyPressedEventHandler, ProcessFailedEventHandler};
+    const VK_F4: u32 = 0x73;
+    let mut token = 0i64;
+    let w = win.clone();
+    let _ = controller.add_AcceleratorKeyPressed(
+        &AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
+            let Some(args) = args else { return Ok(()) };
+            let (mut kind, mut key) = (COREWEBVIEW2_KEY_EVENT_KIND::default(), 0u32);
+            args.KeyEventKind(&mut kind)?;
+            args.VirtualKey(&mut key)?;
+            if kind == COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN && key == VK_F4 {
+                args.SetHandled(true)?;
+                let _ = w.close();
+            }
+            Ok(())
+        })),
+        &mut token,
+    );
+    let (w, asking) = (win.clone(), Arc::new(AtomicBool::new(false)));
+    let _ = core.add_ProcessFailed(
+        &ProcessFailedEventHandler::create(Box::new(move |_, args| {
+            let Some(args) = args else { return Ok(()) };
+            let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+            args.ProcessFailedKind(&mut kind)?;
+            let gone = kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED;
+            if !gone && kind != COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE { return Ok(()); }
+            if asking.swap(true, Ordering::SeqCst) { return Ok(()); }
+            let (win, asking) = (w.clone(), asking.clone());
+            w.dialog()
+                .message("This window has stopped responding. Close it? What was not saved since the last recovery copy is lost.")
+                .title("OfficeMini")
+                .kind(MessageDialogKind::Warning)
+                .buttons(MessageDialogButtons::OkCancelCustom("Close".into(), "Wait".into()))
+                .parent(&w)
+                .show(move |close| {
+                    asking.store(false, Ordering::SeqCst);
+                    if close { let _ = win.destroy(); }
+                });
+            Ok(())
+        })),
+        &mut token,
+    );
+}
+
+/// How long a page may take to put unsaved work away once its window is to close.
+const CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A window that is to close waits for its page, which keeps a recovery copy of unsaved work and then
+/// destroys the window. This makes sure it goes in any case: after CLOSE_WAIT, or at once when the
+/// user asks again because nothing seems to happen.
+fn close_in_any_case(window: &tauri::Window) {
+    use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+    static ASKED: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
+    let label = window.label().to_string();
+    let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    let list = asked.get_or_insert_with(HashMap::new);
+    match list.get(&label) {
+        Some(first) if first.elapsed() < Duration::from_secs(2) => return,
+        Some(_) => { list.remove(&label); let _ = window.destroy(); return; }
+        None => { list.insert(label.clone(), Instant::now()); }
+    }
+    drop(asked);
+    let window = window.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(CLOSE_WAIT);
+        if let Some(list) = ASKED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() { list.remove(&label); }
+        let _ = window.destroy();   // does nothing when it is gone already
     });
 }
 
@@ -567,6 +653,9 @@ pub fn run() {
             take_pending_opens,
             set_app_menu
         ])
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { .. } = event { close_in_any_case(window); }
+        })
         .setup(|app| {
             // The first window is created from tauri.conf.json (hidden); the frontend
             // shows it once the document is rendered to avoid a white flash.

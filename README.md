@@ -36,7 +36,7 @@ One binary, two editors: opening a spreadsheet starts the Sheets editor, which s
 - Markdown files can be edited rendered or as raw source (`Ctrl+Alt+M`, or the "Markdown source" button in the status bar); images referenced by relative paths are loaded from the file's folder.
 - Large embedded images are inflated after the text is on screen, so a 10 MB document still opens in about 100 ms.
 - Start screen with recent files and recovered documents when launched without a file; window size and position are remembered.
-- A recovery copy of unsaved work is written every minute (Format menu to switch off); after a crash the start screen offers it, and opening a file with a newer recovery copy asks which one to use.
+- A recovery copy of unsaved work is written every minute (Format menu to switch off); after a crash the start screen offers it, and opening a file with a newer recovery copy asks which one to use. Closing a window never asks: unsaved work is kept as a recovery copy on the way out. A window that has stopped responding closes too, after five seconds or at the second try.
 - Smart quotes and dashes while typing (Format menu to switch off); the status bar shows the word count of the selection.
 - Undo/redo, hyperlinks, headers and footers with page numbers, page setup, printing.
 - Right-click context menus for text, links, images and tables; tooltips show every shortcut; `Ctrl+/` opens the full shortcut list.

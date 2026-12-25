@@ -394,32 +394,27 @@ export async function showWindow() {
   if (w) { await w.show(); await w.setFocus(); }
 }
 
+/** Closes as the window's X does. */
 export async function closeWindow() {
   const w = await appWindow();
-  if (w) await w.destroy();
+  if (w) await w.close();
   else window.close();
 }
 
-// Alt+F4 reaches the page before the window manager closes the window, and it is the only
-// way to tell that gesture from the title bar's X (both arrive as the same close request).
-let altF4At = 0;
-if (typeof window !== "undefined") {
-  window.addEventListener("keydown", (e) => { if (e.key === "F4" && e.altKey) altF4At = Date.now(); }, true);
-}
-
-/** True when the close request now being handled came from Alt+F4. */
-export function closeWasAltF4(): boolean { return Date.now() - altF4At < 2000; }
-
-/** Register a close-request handler; return false from the callback to keep the window open. */
-export async function onCloseRequested(handler: () => Promise<boolean>) {
+/**
+ * The window is about to close: X, Alt+F4, the taskbar or closeWindow(). It closes once `leaving` is
+ * done. Should the page not answer, the shell closes the window without it (see lib.rs).
+ */
+export async function onCloseRequested(leaving: () => Promise<void>) {
   const w = await appWindow();
-  if (!w) {
-    window.addEventListener("beforeunload", (e) => { /* browser: nothing reliable */ void e; });
-    return;
-  }
+  if (!w) return;
+  let going = false;
   await w.onCloseRequested(async (event) => {
     event.preventDefault();
-    if (await handler()) await w.destroy();
+    if (going) return;
+    going = true;
+    try { await leaving(); } catch (e) { console.warn("closing", e); }
+    await w.destroy();
   });
 }
 
