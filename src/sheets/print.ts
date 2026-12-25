@@ -2,6 +2,7 @@
 // table with the cell styles, frozen rows become a repeating <thead>, and the
 // page is scaled to fit the paper width when asked. Otherwise columns that do not
 // fit go on further pages, as browsers do not continue a page sideways.
+import { CondFormats, iconOf } from "./condformat";
 import { Workbook, Sheet, Range, key, colWidthChars, colHidden, charsToPx, rowHeightPx, mergeAt, inRange } from "./model";
 import { StyleResolver } from "./render-style";
 import { fontFamilyCss } from "./render-style";
@@ -41,7 +42,7 @@ function esc(s: string) { return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").
 /** For a style attribute: font names are quoted, and a bare quote would end the attribute there. */
 function escAttr(s: string) { return s.replace(/&/g, "&amp;").replace(/"/g, "&quot;"); }
 
-export async function printSheet(sheet: Sheet, styles: StyleResolver, range: Range | null, o: PrintOptions, date1904: boolean): Promise<void> {
+export async function printSheet(sheet: Sheet, styles: StyleResolver, range: Range | null, o: PrintOptions, date1904: boolean, looks: CondFormats | null = null): Promise<void> {
   const wb = styles.wb, shapes = shapesOf(wb, sheet);
   await picturesReady(wb, sheet, shapes);
   const wasDark = isDarkMode();
@@ -103,18 +104,20 @@ export async function printSheet(sheet: Sheet, styles: StyleResolver, range: Ran
         width = inside.reduce((w, cc) => w + wide(cc), 0); below = m.c2;
         if (all.find((cc) => cc >= m.c1) !== c && cell) cell = { v: null, s: cell.s };   // goes on from the page before, where its text is
       }
-      const own = styles.get(cell ? cell.s : emptyStyle(sheet, r, c));
+      const dress = (rr: number, cc: number, i: number) => styles.dress(styles.get(i), looks ? looks.at(sheet, rr, cc) : null);
+      const own = dress(m ? m.r1 : r, m ? m.c1 : c, cell ? cell.s : emptyStyle(sheet, r, c));
       let cs = own;
       // Nothing here, but the text of a cell on the page before may run on into this one.
-      if (c === first && c !== all[0] && !m && !filled(r, c)) for (let cc = c - 1; cc >= rg.c1 && c - cc < 60; cc--) if (filled(r, cc)) { if (!mergeAt(sheet, r, cc)) { at = cc; cell = sheet.cells.get(key(r, cc))!; cs = styles.get(cell.s); } break; }
-      const rd = cell ? styles.render(cell, cs) : { text: "", color: null, align: null };
+      if (c === first && c !== all[0] && !m && !filled(r, c)) for (let cc = c - 1; cc >= rg.c1 && c - cc < 60; cc--) if (filled(r, cc)) { if (!mergeAt(sheet, r, cc)) { at = cc; cell = sheet.cells.get(key(r, cc))!; cs = dress(r, cc, cell.s); } break; }
+      const rd = cell && !cs.look?.hideValue ? styles.render(cell, cs) : { text: "", color: null, align: null };
       const number = !!cell && (typeof cell.v === "number" || typeof cell.v === "boolean");
       let align = cs.halign === "general" ? rd.align || (number ? "right" : "left") : cs.halign;
       if (align === "fill" || align === "centerContinuous") align = "left";
       const font = `${cs.italic ? "italic " : ""}${cs.bold ? "bold " : ""}${cs.fontSize}pt ${fontFamilyCss(cs.fontName)}`;
       const indent = cs.indent * 9, st: string[] = [`font:${font}`];
       if (rd.color || cs.color) st.push("color:" + (rd.color || cs.color));
-      if (own.fill) st.push("background:" + own.fill);
+      const bar = own.look?.bar, pct = (n: number) => (n * 100).toFixed(1) + "%";
+      if (own.fill || bar) st.push("background:" + (bar ? `linear-gradient(90deg,transparent ${pct(bar.from)},${bar.color} ${pct(bar.from)},${bar.color} ${pct(bar.to)},transparent ${pct(bar.to)}) ` : "") + (own.fill || ""));
       st.push("vertical-align:" + (cs.valign === "center" ? "middle" : cs.valign));
       if (cs.underline || cs.strike) st.push("text-decoration:" + (cs.underline ? "underline " : "") + (cs.strike ? "line-through" : ""));
       let text = esc(rd.text);
@@ -149,6 +152,7 @@ export async function printSheet(sheet: Sheet, styles: StyleResolver, range: Ran
       }
       const inCell = cell?.vm ? cellPicture(wb, cell) : null, l = inCell ? pictureOf(wb, inCell, () => {}) : null;
       if (l) text = `<img src="${l.url}" style="display:block;margin:auto;max-width:${width - 6}px;max-height:${rowHeightPx(sheet, r) - 2}px">`;
+      if (own.look?.icon && cell) { const i = iconOf(own.look.icon); st.push("position:relative"); text = `<svg viewBox="0 0 16 16" style="position:absolute;left:2px;bottom:2px;width:${own.fontSize}pt;height:${own.fontSize}pt"><path d="${i.d}" fill="${i.color}" fill-rule="evenodd" transform="rotate(${i.turn} 8 8)"/></svg>` + text; }
       const objects = hung.get(k);
       if (objects) { st.push("position:relative"); text = objects + text; }
       return `<td${span} style="${escAttr(st.join(";"))}">${text}</td>`;

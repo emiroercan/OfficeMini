@@ -12,6 +12,8 @@ export function subtractRange(rg: Range, rem: Range): Range[] {
   if (rem.c2 < rg.c2) out.push({ r1, c1: rem.c2 + 1, r2, c2: rg.c2 });
   return out;
 }
+/** The cell the formulas of a rule are written for: the first of all its areas. */
+export function baseOf(ranges: Range[]): { r: number; c: number } { return { r: Math.min(...ranges.map((g) => g.r1)), c: Math.min(...ranges.map((g) => g.c1)) }; }
 export function takeOut(from: Range[], what: Range[]): Range[] { let out = from; for (const w of what) out = out.flatMap((rg) => subtractRange(rg, w)); return out; }
 export function sqrefOf(ranges: Range[]): string {
   return ranges.map((rg) => (rg.r1 === 0 && rg.r2 >= MAXR - 1 && rg.c2 < MAXC - 1 ? `${colName(rg.c1)}1:${colName(rg.c2)}${MAXR}` : rangeRef(rg))).join(" ");

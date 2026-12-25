@@ -5,7 +5,11 @@ import { layoutEntry, structuralEntry, insertDelete } from "../src/sheets/edit";
 import { setLocale } from "../src/sheets/numfmt";
 import { Engine } from "../src/sheets/formula/engine";
 import { accepts, listItems, ruleAt, rulesOf, setRule, Rule } from "../src/sheets/validation";
-import { rangeRef, Range } from "../src/sheets/model";
+import { rangeRef, Range, parseRef } from "../src/sheets/model";
+import { addCondRule, clearCondRules, CondFormats, condRules, NewRule, removeCondRule } from "../src/sheets/condformat";
+import { loadXlsx } from "../src/sheets/xlsx-read";
+import { writeXlsx } from "../src/sheets/xlsx-write";
+import { describeCond } from "../src/sheets/condformat-ui";
 import { put } from "./util";
 
 beforeEach(() => setLocale("tr"));
@@ -48,5 +52,56 @@ describe("allowed values", () => {
     const items = (f1: string, r = 0) => { setRule(s, [area(0, 0, 9)], rule({ f1 })); return listItems(wb, engine, s, ruleAt(s, r, 0)!, r, 0).items.map((i) => i.text); };
     expect(items("$B$1:$B$9")).toEqual(["b", "a", "1,5"]); expect(items("B:B")).toEqual(["b", "a", "1,5"]);
     expect(items("Liste")).toEqual(["b", "a"]); expect(items('INDIRECT("B1:B2")')).toEqual(["b", "a"]); expect(items("B1", 1)).toEqual(["a"]);
+  });
+});
+
+describe("conditional formats", () => {
+  const book = (values: (number | string | null)[]) => {
+    const wb = blankWorkbook(), s = wb.sheets[0], engine = new Engine(wb), looks = new CondFormats(wb, () => engine);
+    values.forEach((v, i) => { if (v !== null) put(s, "A" + (i + 1), v); });
+    /** Which of the cells a rule marks, as a row of x and dots. */
+    const marks = (n: NewRule, on = area(0, 0, values.length - 1)) => { s.rawBlocks = []; addCondRule(wb, s, [on], { dxf: { fill: "FF0000" }, ...n }); looks.clear(); return values.map((_v, i) => (looks.at(s, i, 0)?.fill ? "x" : ".")).join(""); };
+    return { wb, s, looks, marks };
+  };
+  test("which cells each kind of rule marks", () => {
+    const { marks } = book([5, 10, null, "Kargo", 10, -3]);
+    expect(marks({ type: "cellIs", op: "greaterThan", f: ["4"] })).toBe("xx.xx.");   // text counts as more than any number, as in Excel
+    expect(marks({ type: "cellIs", op: "lessThan", f: ["1"] })).toBe("..x..x");
+    expect(marks({ type: "cellIs", op: "between", f: ["10", "5"] })).toBe("xx..x.");
+    expect(marks({ type: "cellIs", op: "equal", f: ['"KARGO"'] })).toBe("...x..");
+    expect(marks({ type: "cellIs", op: "equal", f: ["$A$2"] })).toBe(".x..x."); expect(marks({ type: "cellIs", op: "lessThan", f: ["A2"] })).toBe("x.x..x");
+    expect(marks({ type: "containsText", text: "arg", f: [] })).toBe("...x..");
+    expect(marks({ type: "duplicateValues" })).toBe(".x..x."); expect(marks({ type: "uniqueValues" })).toBe("x..x.x");
+    expect(marks({ type: "top10", rank: 1 })).toBe(".x..x."); expect(marks({ type: "top10", rank: 2, bottom: true })).toBe("x....x");
+    expect(marks({ type: "aboveAverage" })).toBe(".x..x."); expect(marks({ type: "aboveAverage", above: false })).toBe("x....x");
+    expect(marks({ type: "containsBlanks", f: ["LEN(TRIM(A1))=0"] })).toBe("..x...");
+    expect(marks({ type: "expression", f: ["$A1=10"] })).toBe(".x..x."); expect(marks({ type: "expression", f: ["NOSUCH(A1)"] })).toBe("......");
+  });
+  test("the first rule wins, others add to it, and one can end the row", () => {
+    const { wb, s, looks } = book([5]);
+    addCondRule(wb, s, [area(0, 0)], { type: "cellIs", op: "greaterThan", f: ["1"], dxf: { fill: "00FF00", bold: true } });
+    addCondRule(wb, s, [area(0, 0)], { type: "cellIs", op: "greaterThan", f: ["2"], dxf: { fill: "FF0000", color: "FFFFFF" } });
+    expect(looks.at(s, 0, 0)).toMatchObject({ fill: "FF0000", color: "FFFFFF", bold: true });
+    s.rawBlocks = s.rawBlocks.map((b) => ({ ...b, xml: b.xml.replace('priority="1"', 'priority="1" stopIfTrue="1"') }));
+    expect(looks.at(s, 0, 0)!.bold).toBeUndefined();
+    expect(condRules(wb, s).map(describeCond)).toEqual(["Value is greater than 2", "Value is greater than 1"]);
+  });
+  test("colour scales, bars and icons of a file", () => {
+    const { s, looks } = book([0, 5, 10, "x"]), rule = (x: string) => { s.rawBlocks = [{ name: "conditionalFormatting", xml: `<conditionalFormatting sqref="A1:A4"><cfRule ${x}</cfRule></conditionalFormatting>` }]; return [0, 1, 2, 3].map((r) => looks.at(s, r, 0)); };
+    expect(rule('type="colorScale" priority="1"><colorScale><cfvo type="min"/><cfvo type="max"/><color rgb="FF000000"/><color rgb="FFFF8000"/></colorScale>').map((l) => l?.fill)).toEqual(["000000", "804000", "FF8000", undefined]);
+    expect(rule('type="dataBar" priority="1"><dataBar showValue="0"><cfvo type="num" val="0"/><cfvo type="max"/><color rgb="FF638EC6"/></dataBar>').map((l) => l?.bar && [l.bar.to.toFixed(2), l.hideValue])).toEqual([["0.10", true], ["0.50", true], ["0.90", true], undefined]);
+    expect(rule('type="iconSet" priority="1"><iconSet iconSet="3Arrows" reverse="1"><cfvo type="percent" val="0"/><cfvo type="percent" val="33"/><cfvo type="percent" val="67"/></iconSet>').map((l) => l?.icon?.i)).toEqual([2, 1, 0, undefined]);
+  });
+  test("made, saved, opened, removed", () => {
+    const { wb, s } = book([1, 2, 3]); s.dirty = true;
+    addCondRule(wb, s, [area(0, 0, 2)], { type: "cellIs", op: "greaterThan", f: ["1"], dxf: { fill: "FFC7CE", color: "9C0006" } });
+    addCondRule(wb, s, [area(0, 0, 2)], { type: "expression", f: ["$A1<3"], dxf: { fill: "FFC7CE", color: "9C0006" } });
+    addCondRule(wb, s, [area(0, 0, 2)], { type: "colorScale", scale: [{ type: "min", color: "FFFFFF" }, { type: "max", color: "63BE7B" }] });
+    const again = loadXlsx(writeXlsx(wb), null), t = again.sheets[0], engine = new Engine(again), looks = new CondFormats(again, () => engine);
+    expect(condRules(again, t).map((r) => r.type)).toEqual(["colorScale", "expression", "cellIs"]);
+    expect([looks.at(t, 0, 0), looks.at(t, 2, 0)]).toMatchObject([{ fill: "FFFFFF", color: "9C0006" }, { fill: "63BE7B", color: "9C0006" }]);
+    removeCondRule(t, condRules(again, t)[0]); expect(condRules(again, t).map((r) => r.type)).toEqual(["expression", "cellIs"]);
+    clearCondRules(t, [area(0, 0)]); expect(condRules(again, t).map((r) => `${r.ranges.map(rangeRef)} ${r.f}`)).toEqual(["A2:A3 $A2<3", "A2:A3 1"]);
+    clearCondRules(t, [parseRef("A1:A9")!]); expect(t.rawBlocks.some((b) => b.name === "conditionalFormatting")).toBe(false);
   });
 });

@@ -6,6 +6,7 @@ import { StyleResolver, CellStyle } from "./render-style";
 import { fontFamilyCss } from "./render-style";
 import { subtractRange } from "./sqref";
 import { hasList } from "./validation";
+import { CondFormats, iconOf } from "./condformat";
 import { Shape, Box, Corner, Placement, shapesOf, paintShape, paintPicture, pictureOf, cellPicture } from "./drawings";
 
 export type Hit =
@@ -303,7 +304,7 @@ export class Grid {
    * clears the map in readColors. Throwing it away here made every keystroke repaint from
    * scratch - 12 ms instead of 1.6 ms on a 350-row sheet, which is what made editing drag.
    */
-  invalidate() { this.fitCache.clear(); this.layout(); this.schedule(); }
+  invalidate() { this.looks?.clear(); this.fitCache.clear(); this.layout(); this.schedule(); }
 
   // ---- geometry helpers ------------------------------------------------------
 
@@ -1019,8 +1020,12 @@ export class Grid {
     return f;
   }
 
-  private displayText(cell: Cell, cs: CellStyle, styleIdx: number): { text: string; color: string | null; align: string | null } {
-    const k = styleIdx + "|" + this.styles.version + (this.showFormulas ? "|f" : "");
+  /** Conditional formats, worked out as cells are drawn. */
+  looks: CondFormats | null = null;
+  private dress(r: number, c: number, cs: CellStyle): CellStyle { const s = this.sheet(); return this.looks && s.rawBlocks.length ? this.styles.dress(cs, this.looks.at(s, r, c)) : cs; }
+
+  private displayText(cell: Cell, cs: CellStyle): { text: string; color: string | null; align: string | null } {
+    const k = cs.numFmt + "|" + this.styles.version + (this.showFormulas ? "|f" : "");
     const cached = this.textCache.get(cell);
     if (cached && cached.key === k) return cached;
     const r = this.showFormulas && cell.f !== undefined ? { text: "=" + cell.f, color: null, align: "left" as const } : this.styles.render(cell, cs);
@@ -1152,6 +1157,7 @@ export class Grid {
     const inMergeNotAnchor = (r: number, c: number) => merges.some((m) => inRange(m, r, c) && !(m.r1 === r && m.c1 === c));
     const drawFill = (r: number, c: number, x: number, y: number, w: number, h: number, cell: Cell | undefined, cs: CellStyle) => {
       if (cs.fill) { ctx.fillStyle = cs.fill; ctx.fillRect(x, y, w + 1, h + 1); }
+      this.drawBar(cs, x, y, w, h);
       void r; void c; void cell;
     };
     const cellBox = (r: number, c: number) => {
@@ -1166,9 +1172,10 @@ export class Grid {
       for (const ci of s.cols) if (c >= ci.min && c <= ci.max && ci.style) return ci.style;
       return 0;
     };
+    const rules = !!this.looks && this.looks.any(s);
     // merged anchors may start before the visible range
     const extraAnchors = merges.filter((m) => m.r1 < ra || m.c1 < ca).map((m) => ({ r: m.r1, c: m.c1 }));
-    for (const { r, c } of extraAnchors) { const cell = s.cells.get(key(r, c)); const cs = this.styles.get(styleOf(r, c, cell)); const b = cellBox(r, c); drawFill(r, c, b.x, b.y, b.w, b.h, cell, cs); }
+    for (const { r, c } of extraAnchors) { const cell = s.cells.get(key(r, c)); const cs = this.dress(r, c, this.styles.get(styleOf(r, c, cell))); const b = cellBox(r, c); drawFill(r, c, b.x, b.y, b.w, b.h, cell, cs); }
     for (let r = ra; r <= rb; r++) {
       const h = this.rowHeightPxZ(r); if (h <= 0) continue;
       for (let c = ca; c <= cb; c++) {
@@ -1176,8 +1183,8 @@ export class Grid {
         if (inMergeNotAnchor(r, c)) continue;
         const cell = s.cells.get(key(r, c));
         const si = styleOf(r, c, cell);
-        if (!si && !cell) continue;
-        const cs = this.styles.get(si);
+        if (!si && !cell && !rules) continue;
+        const cs = this.dress(r, c, this.styles.get(si));
         const b = cellBox(r, c);
         drawFill(r, c, b.x, b.y, b.w, b.h, cell, cs);
       }
@@ -1188,7 +1195,7 @@ export class Grid {
     for (const { r, c } of extraAnchors) {
       const cell = s.cells.get(key(r, c));
       if (!cell || ((cell.v === null || cell.v === "") && !(this.showFormulas && cell.f !== undefined))) continue;
-      const cs = this.styles.get(cell.s);
+      const cs = this.dress(r, c, this.styles.get(cell.s));
       const b = cellBox(r, c);
       this.drawText(r, c, cell, cs, b.x, b.y, b.w, b.h, overflowTargets);
     }
@@ -1199,7 +1206,7 @@ export class Grid {
         const cell = s.cells.get(key(r, c));
         if (!cell || ((cell.v === null || cell.v === "") && !(this.showFormulas && cell.f !== undefined))) continue;
         const w = this.colWidthPx(c); if (w <= 0) continue;
-        const cs = this.styles.get(cell.s);
+        const cs = this.dress(r, c, this.styles.get(cell.s));
         const b = cellBox(r, c), arrow = s.rawBlocks.length && hasList(s, r, c) ? this.listBtnRect(b.x, b.y, b.w, b.h).s : 0;
         this.drawText(r, c, cell, cs, b.x, b.y, arrow * 2 < b.w ? b.w - arrow : b.w, b.h, overflowTargets);
       }
@@ -1208,8 +1215,8 @@ export class Grid {
     for (const { r, c } of extraAnchors) {
       const cell = s.cells.get(key(r, c));
       const si = styleOf(r, c, cell);
-      if (!si) continue;
-      const bd = this.styles.get(si).borders;
+      if (!si && !rules) continue;
+      const bd = this.dress(r, c, this.styles.get(si)).borders;
       if (!bd.top && !bd.bottom && !bd.left && !bd.right) continue;
       const b = cellBox(r, c);
       this.drawBorders(bd, b.x, b.y, b.w, b.h);
@@ -1219,8 +1226,8 @@ export class Grid {
       for (let c = ca; c <= cb; c++) {
         const cell = s.cells.get(key(r, c));
         const si = styleOf(r, c, cell);
-        if (!si) continue;
-        const cs = this.styles.get(si);
+        if (!si && !rules) continue;
+        const cs = this.dress(r, c, this.styles.get(si));
         const bd = cs.borders;
         if (!bd.top && !bd.bottom && !bd.left && !bd.right) continue;
         const b = inMergeNotAnchor(r, c) ? null : cellBox(r, c);
@@ -1242,7 +1249,7 @@ export class Grid {
       if (inMergeNotAnchor(r, c) || !hasList(s, r, c)) continue;
       const b = cellBox(r, c), q = this.listBtnRect(b.x, b.y, b.w, b.h), cell = s.cells.get(key(r, c)), on = this.selection.active.r === r && this.selection.active.c === c;
       if (q.s < 7 * z || (!on && b.w < 2 * q.s)) continue;
-      ctx.fillStyle = on ? this.colors.headerBg : this.styles.get(styleOf(r, c, cell)).fill || this.colors.paper; ctx.fillRect(q.x, q.y, q.s, q.s);
+      ctx.fillStyle = on ? this.colors.headerBg : this.dress(r, c, this.styles.get(styleOf(r, c, cell))).fill || this.colors.paper; ctx.fillRect(q.x, q.y, q.s, q.s);
       if (on) { ctx.strokeStyle = this.colors.frozenLine; ctx.lineWidth = 1; ctx.strokeRect(q.x + 0.5, q.y + 0.5, q.s - 1, q.s - 1); }
       const w = q.s * 0.24, mx = q.x + q.s / 2, my = q.y + q.s / 2;
       ctx.fillStyle = on ? this.colors.text : this.colors.frozenLine; ctx.beginPath(); ctx.moveTo(mx - w, my - w * 0.5); ctx.lineTo(mx + w, my - w * 0.5); ctx.lineTo(mx, my + w * 0.6); ctx.fill();
@@ -1336,7 +1343,13 @@ export class Grid {
       if (size && f > 0) paintPicture(ctx, this.wb, picture, { x: x + (w - size.w * f) / 2, y: y + (h - size.h * f) / 2, w: size.w * f, h: size.h * f }, null, null, z, this.dpr, () => this.schedule());
       return;
     }
-    const d = this.displayText(cell, cs, cell.s);
+    if (cs.look?.icon) {
+      const i = iconOf(cs.look.icon), q = Math.min(cs.fontSize * z * 96 / 72, h - 2, w - 2) / 16;
+      if (q > 0) { ctx.save(); ctx.translate(x + 2 * z + 8 * q, cs.valign === "top" ? y + 2 + 8 * q : cs.valign === "center" ? y + h / 2 : y + h - 2 - 8 * q); ctx.rotate((i.turn * Math.PI) / 180); ctx.scale(q, q); ctx.translate(-8, -8); ctx.fillStyle = i.color; ctx.fill(new Path2D(i.d), "evenodd"); ctx.restore(); }
+      x += 16 * q; w -= 16 * q;
+    }
+    if (cs.look?.hideValue && !this.showFormulas) return;
+    const d = this.displayText(cell, cs);
     let text = d.text;
     if (!text) return;
     ctx.font = this.font(cs);
@@ -1423,6 +1436,12 @@ export class Grid {
     ctx.restore();
   }
 
+  /** The bar of a conditional format, inside the cell. */
+  private drawBar(cs: CellStyle, x: number, y: number, w: number, h: number) {
+    const b = cs.look?.bar; if (!b) return;
+    this.ctx.fillStyle = b.color; this.ctx.fillRect(x + 1 + b.from * (w - 2), y + 1, (b.to - b.from) * (w - 2), h - 2);
+  }
+
   private pictureSize(part: string): { w: number; h: number } | null {
     const l = pictureOf(this.wb, part, () => this.schedule());
     return l?.ok ? { w: l.img.naturalWidth || 300, h: l.img.naturalHeight || 150 } : null;
@@ -1464,8 +1483,8 @@ export class Grid {
           ctx.save(); ctx.globalCompositeOperation = "destination-out"; ctx.fillStyle = "#000"; ctx.fillRect(ax, ay, aw, ah); ctx.restore();
           // re-fill any cell fill under the active cell
           const cell = this.sheet().cells.get(key(a.r, a.c));
-          const cs = this.styles.get(cell ? cell.s : 0);
-          ctx.fillStyle = cs.fill || this.colors.paper; ctx.fillRect(ax, ay, aw, ah);
+          const cs = this.dress(a.r, a.c, this.styles.get(cell ? cell.s : 0));
+          ctx.fillStyle = cs.fill || this.colors.paper; ctx.fillRect(ax, ay, aw, ah); this.drawBar(cs, ax, ay, aw, ah);
           if (cell) this.drawText(a.r, a.c, cell, cs, ax, ay, aw, ah, []);
         }
         ctx.strokeStyle = this.colors.accent; ctx.lineWidth = 2 * Math.max(1, Math.min(z, 1.5));
@@ -1500,11 +1519,11 @@ export class Grid {
     for (let r = 0; r <= s.maxRow; r++) {
       const cell = s.cells.get(key(r, c));
       if (!cell || cell.v === null || cell.v === "") continue;
-      const cs = this.styles.get(cell.s);
-      const t = this.displayText(cell, cs, cell.s).text;
+      const cs = this.dress(r, c, this.styles.get(cell.s));
+      const t = this.displayText(cell, cs).text;
       ctx.font = this.font(cs);
       const wv = Math.max(...t.split("\n").map((l) => ctx.measureText(l).width));
-      best = Math.max(best, wv + 8 * this.zoom + cs.indent * 9 * this.zoom);
+      best = Math.max(best, wv + (cs.look?.icon ? 18 : 8) * this.zoom + cs.indent * 9 * this.zoom);
     }
     return best / this.zoom;
   }
@@ -1516,11 +1535,11 @@ export class Grid {
     for (let c = 0; c <= s.maxCol; c++) {
       const cell = s.cells.get(key(r, c));
       if (!cell || cell.v === null || cell.v === "") continue;
-      const cs = this.styles.get(cell.s);
+      const cs = this.dress(r, c, this.styles.get(cell.s));
       const fontPx = cs.fontSize * 96 / 72;
       const lineH = Math.round(fontPx * 1.25);
       let lines = 1;
-      const t = this.displayText(cell, cs, cell.s).text;
+      const t = this.displayText(cell, cs).text;
       if (cs.wrap) {
         ctx.font = this.font(cs);
         const w = (this.colX.length > c + 1 ? this.colWidthPx(c) / this.zoom : charsToPx(colWidthChars(s, c))) - 6;

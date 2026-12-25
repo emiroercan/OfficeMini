@@ -7,7 +7,7 @@ import { shiftFormula, formulaFromFile, formulaToFile } from "./formula/tokens";
 import { decodeXmlAttr } from "../docx/zip";
 import { escapeXml, escapeXmlText } from "../docx/xml";
 import { formatValue, foldText, formatCodeFor } from "./numfmt";
-import { sqrefOf, takeOut } from "./sqref";
+import { sqrefOf, takeOut, baseOf } from "./sqref";
 
 export type RuleType = "list" | "whole" | "decimal" | "date" | "time" | "textLength" | "custom" | "any";
 export type RuleOp = "between" | "notBetween" | "equal" | "notEqual" | "greaterThan" | "lessThan" | "greaterThanOrEqual" | "lessThanOrEqual";
@@ -53,7 +53,7 @@ export function ruleAt(sheet: Sheet, r: number, c: number): Rule | null {
 export function hasList(sheet: Sheet, r: number, c: number): boolean { const rule = ruleAt(sheet, r, c); return !!rule && rule.arrow; }
 
 /** A formula of the rule as it reads in the cell (r, c): it is written for the first cell of the rule. */
-const here = (rule: Rule, f: string, r: number, c: number) => shiftFormula(f, r - rule.ranges[0].r1, c - rule.ranges[0].c1);
+const here = (rule: Rule, f: string, r: number, c: number) => { const b = baseOf(rule.ranges); return shiftFormula(f, r - b.r, c - b.c); };
 
 export interface ListItem { text: string; v: Value; }
 /** The choices of a list. `typed` ones are to be read as if somebody typed them ("5" is a number). */
@@ -114,7 +114,7 @@ export function setRule(sheet: Sheet, ranges: Range[], rule: Omit<Rule, "ranges"
     if (!left.length) return "";
     if (now === sqrefOf(rangesOf(old))) return all;
     // The formulas are written for the first cell: they move along when another one becomes the first.
-    const a = rangesOf(old)[0], dr = left[0].r1 - a.r1, dc = left[0].c1 - a.c1;
+    const a = baseOf(rangesOf(old)), b = baseOf(left), dr = b.r - a.r, dc = b.c - a.c;
     let out = tag.includes(":") ? all.replace(/(<\w+:sqref>)[^<]*/, (_m, p) => p + now) : all.replace(/(\ssqref=")[^"]*/, (_m, p) => p + now);
     if (dr || dc) out = out.replace(/(<(?:\w+:)?(?:f|formula1|formula2)>)([^<]+)(<)/g, (_m, p, f, q) => p + escapeXmlText(formulaToFile(shiftFormula(formulaFromFile(decodeXmlAttr(f)), dr, dc))) + q);
     return out;

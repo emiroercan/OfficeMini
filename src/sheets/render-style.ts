@@ -3,6 +3,7 @@ import { Workbook, Xf, Font, Fill, Border, BorderSide, Cell, Value, isError } fr
 import { resolveColor } from "./colors";
 import { formatCodeFor, formatValue, Rendered } from "./numfmt";
 import { cssTextColor, cssBgColor, isDarkMode } from "../docx/props";
+import type { Look } from "./condformat";
 
 export interface SideStyle { style: string; color: string; }
 export interface CellStyle {
@@ -14,6 +15,8 @@ export interface CellStyle {
   valign: "top" | "center" | "bottom";
   wrap: boolean; indent: number; rotation: number; shrink: boolean;
   numFmt: string; numFmtId: number;
+  /** What a conditional format adds: a bar, an icon, or that the value itself is not shown. */
+  look?: { bar?: { from: number; to: number; color: string }; icon?: { set: string; i: number; of: number }; hideValue?: boolean };
 }
 
 const FONT_FALLBACK: Record<string, string> = {
@@ -76,6 +79,22 @@ export class StyleResolver {
       numFmt: formatCodeFor(xf.numFmtId, st.numFmts), numFmtId: xf.numFmtId,
     };
     this.cache.set(idx, cs);
+    return cs;
+  }
+
+  private dressed = new WeakMap<Look, { of: CellStyle; cs: CellStyle }>();
+  /** A style with what the conditional formats of the cell change about it. */
+  dress(of: CellStyle, l: Look | null): CellStyle {
+    if (!l) return of;
+    const known = this.dressed.get(l);
+    if (known && known.of === of) return known.cs;
+    const cs: CellStyle = { ...of };
+    if (l.bold !== undefined) cs.bold = l.bold; if (l.italic !== undefined) cs.italic = l.italic; if (l.strike !== undefined) cs.strike = l.strike; if (l.underline !== undefined) cs.underline = l.underline;
+    if (l.color) cs.color = concrete(cssTextColor(l.color)); if (l.fill) cs.fill = concrete(cssBgColor(l.fill));
+    if (l.border) { const b = l.border; cs.borders = { top: this.side(b.top) || of.borders.top, bottom: this.side(b.bottom) || of.borders.bottom, left: this.side(b.left) || of.borders.left, right: this.side(b.right) || of.borders.right }; }
+    if (l.numFmt) cs.numFmt = l.numFmt;
+    if (l.bar || l.icon || l.hideValue) cs.look = { bar: l.bar && { ...l.bar, color: concrete(cssBgColor(l.bar.color))! }, icon: l.icon, hideValue: l.hideValue };
+    this.dressed.set(l, { of, cs });
     return cs;
   }
 

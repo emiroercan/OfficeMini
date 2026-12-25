@@ -174,7 +174,7 @@ const sig15 = (v: number) => (Number.isInteger(v) ? v : Number(v.toPrecision(15)
 /** Lower case for matching; "İ" becomes a plain "i" (one character, so positions in the text hold). */
 function lower(s: string): string { const l = s.replace(/İ/g, "i").toLowerCase(); return l; }
 
-function compare(a: Val, b: Val): number {
+export function compare(a: Val, b: Val): number {
   const rank = (v: Val) => (typeof v === "number" ? 0 : typeof v === "string" ? 1 : typeof v === "boolean" ? 2 : 0);
   if (a === null) a = typeof b === "string" ? "" : typeof b === "boolean" ? false : 0;
   if (b === null) b = typeof a === "string" ? "" : typeof a === "boolean" ? false : 0;

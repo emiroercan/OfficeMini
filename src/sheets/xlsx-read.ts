@@ -83,6 +83,20 @@ function parseFill(el: Element, decls: Map<string, string>): Fill {
   return fill;
 }
 
+/** What a rule changes about a cell: only what is named in it. */
+export interface Dxf { bold?: boolean; italic?: boolean; strike?: boolean; underline?: boolean; color?: Color | null; fill?: Color | null; border?: Border; numFmt?: string; }
+export function parseDxf(el: Element): Dxf {
+  const d: Dxf = {}, font = kid(el, "font"), p = kid(kid(el, "fill"), "patternFill"), border = kid(el, "border");
+  for (const [tag, name] of [["b", "bold"], ["i", "italic"], ["strike", "strike"]] as const) { const e = kid(font, tag); if (e) d[name] = bool(e, "val", true); }
+  const u = kid(font, "u"); if (u) d.underline = (a(u, "val") || "single") !== "none";
+  if (kid(font, "color")) d.color = parseColor(kid(font, "color"));
+  if (p && a(p, "patternType") !== "none") d.fill = parseColor(kid(p, "bgColor")) || parseColor(kid(p, "fgColor"));   // the background is the colour of a plain fill here
+  if (border) d.border = parseBorder(border, new Map());
+  const code = a(kid(el, "numFmt"), "formatCode"); if (code) d.numFmt = code;
+  return d;
+}
+export { parseColor };
+
 function parseSide(el: Element | null): BorderSide | null {
   if (!el) return null;
   const style = a(el, "style");

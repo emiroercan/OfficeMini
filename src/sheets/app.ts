@@ -26,6 +26,8 @@ import { pictureTools, PICTURE_TYPES } from "./pictures";
 import { cellPicture, releasePictures } from "./drawings";
 import { Rule, ListItem, ruleAt, hasList, listItems, sameItem, accepts, setRule } from "./validation";
 import { showChoices, refuse, ruleDialog, cellTip } from "./validation-ui";
+import { CondFormats, addCondRule, removeCondRule, clearCondRules } from "./condformat";
+import { condDialog } from "./condformat-ui";
 import { pivotDialog, computePivot, pivotDefs, PivotDef } from "./pivot";
 import { setDarkMode } from "../docx/props";
 import { el, showMenu, MenuItem, tooltip, closeAllPopups, icon, showPopup } from "../ui/widgets";
@@ -177,6 +179,7 @@ function installWorkbook(wbk: Workbook, path: string | null, kind: Kind) {
     app.grid.wb = wbk; app.grid.styles = app.styles; app.grid.clipRange = null;
     app.grid.setSheet(wbk.active);
   }
+  app.grid.looks = new CondFormats(wbk, () => app.engine!);
   app.grid.invalidate();
   app.dirty = false;
   updateTitle();
@@ -793,6 +796,13 @@ function openList(r: number, c: number) {
 function validationDialog() {
   const s = sheet(), ranges = grid().selection.ranges.map((r) => ({ ...r })), { r, c } = grid().selection.active;
   ruleDialog(ranges, ruleAt(s, r, c), (rule) => { layout(rule ? "Allowed values" : "Remove rule", () => setRule(s, ranges, rule)); focusGrid(); }, flash);
+}
+function condFormatDialog() {
+  const s = sheet(), ranges = grid().selection.ranges.map((r) => ({ ...r }));
+  condDialog({
+    wb: wb(), sheet: s, ranges, first: cellRef(Math.min(...ranges.map((r) => r.r1)), Math.min(...ranges.map((r) => r.c1))), flash,
+    add: (n) => layout("Conditional format", () => addCondRule(wb(), s, ranges, n)), remove: (r) => layout("Remove conditional format", () => removeCondRule(s, r)),
+  });
 }
 /** The hint a rule has for its cell, shown while the cell is selected. */
 function updateCellTip() {
@@ -2265,6 +2275,7 @@ function showContextMenu(e: MouseEvent, hit: Hit) {
     { label: merged ? "Unmerge cells" : "Merge cells", action: () => toggleMerge() },
     { label: "Freeze", submenu: freezeMenu() },
     { label: "Number format", submenu: numberFormatMenu() },
+    { label: "Conditional formatting…", action: () => condFormatDialog() },
     { label: "Drop-down list and allowed values…", action: () => validationDialog() },
     { sep: true },
     { label: "Column width…", action: () => columnWidthDialog() },
@@ -2364,6 +2375,9 @@ function buildMenubar() {
         { label: "Italic", key: `${MOD}+I`, checked: cs.italic, action: () => toggleFont("italic") },
         { label: "Underline", key: `${MOD}+U`, checked: cs.underline, action: () => toggleFont("underline") },
         { label: "Strikethrough", key: `${MOD}+5`, checked: cs.strike, action: () => toggleFont("strike") },
+        { sep: true },
+        { label: "Conditional formatting…", action: () => condFormatDialog() },
+        { label: "Clear conditional formats", action: () => { const rs = grid().selection.ranges.map((r) => ({ ...r })); layout("Clear conditional formats", () => clearCondRules(sheet(), rs)); } },
         { sep: true },
         { label: "Align", submenu: [
           { label: "Left", key: `${MOD}+L`, checked: cs.halign === "left", action: () => applyStyle({ halign: "left" }, "Align left") },
@@ -2692,7 +2706,7 @@ async function print() {
   const o = await printDialog(hasSel);
   if (!o) return;
   closeDialog();
-  await printSheet(sheet(), styles(), o.range === "selection" ? selRange() : null, o, wb().date1904);
+  await printSheet(sheet(), styles(), o.range === "selection" ? selRange() : null, o, wb().date1904, grid().looks);
   grid().invalidate();
 }
 

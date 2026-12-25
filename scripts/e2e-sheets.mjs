@@ -243,6 +243,19 @@ try {
     await js(() => { om.app.wb = om.loadXlsx(om.writeXlsx(om.wb()), null); om.grid().wb = om.app.wb; om.grid().setSheet(0); });
     eq(await js(async () => { const V = await import("/src/sheets/validation.ts"); return V.rulesOf(om.sheet()).map((r) => [r.type, r.f1, r.arrow, r.strict, JSON.stringify(r.ranges[0])].join(" ")); }), ['list "Açık,Kapalı,5" true stop {"r1":2,"c1":0,"r2":5,"c2":0}', 'list Two!A1:A4 true stop {"r1":2,"c1":1,"r2":2,"c2":1}'], "saved, after a row was put in");
   });
+  await check("conditional formats: made in the dialog, follow the values, undone, removed", async (eq) => {
+    const look = (ref) => js((ref) => { const g = om.grid(), m = /([A-Z]+)(\d+)/.exec(ref); return g.looks.at(om.sheet(), +m[2] - 1, m[1].charCodeAt(0) - 65)?.fill || null; }, ref), looks = async () => { const out = []; for (const r of ["A2", "A3", "A4"]) out.push(await look(r)); return out; };
+    const pixel = (ref) => js((ref) => { const g = om.grid(), m = /([A-Z]+)(\d+)/.exec(ref), q = g.cellRect(+m[2] - 1, m[1].charCodeAt(0) - 65), d = g.dpr; return [...g.canvas.getContext("2d").getImageData((q.x + 4) * d, (q.y + 4) * d, 1, 1).data].slice(0, 3); }, ref);
+    const openDialog = async () => { await click(...(await js(() => { const e = [...document.querySelectorAll(".menu-title")].find((e) => e.textContent === "Format").getBoundingClientRect(); return [e.x + 8, e.y + 8]; }))); await sleep(60); await menu("Conditional formatting"); await sleep(60); };
+    const button = (t) => js((t) => [...document.querySelectorAll(".dialog button")].find((e) => e.textContent === t).click(), t);
+    await fresh({ Sheet1: [["n"], [5], [50], [500]] });
+    await select("A2:A4"); await openDialog(); await js(() => { document.querySelector(".rule-dialog input[type=text]").value = "40"; }); await button("Add rule"); await sleep(60);
+    eq(await js(() => [...document.querySelectorAll(".cond-item")].map((e) => e.textContent)), ["AbcValue is greater than 40A2:A4✕"], "listed"); await button("Close"); await sleep(60);
+    eq(await looks(), [null, "FFC7CE", "FFC7CE"], "marked"); await select("C1"); await sleep(60); eq(await pixel("A3"), [255, 199, 206], "drawn");
+    await select("A2"); await type("41"); await press("Enter"); await sleep(40); eq(await looks(), ["FFC7CE", "FFC7CE", "FFC7CE"], "follows the value");
+    await press("z", "ctrl"); await press("z", "ctrl"); await sleep(40); eq(await looks(), [null, null, null], "undone"); await press("y", "ctrl"); await sleep(40); eq(await looks(), [null, "FFC7CE", "FFC7CE"], "again");
+    await openDialog(); await js(() => document.querySelector(".cond-del").click()); await sleep(40); eq(await js(() => document.querySelector(".cond-list").textContent), "This sheet has no rules yet.", "removed"); await button("Close"); eq(await looks(), [null, null, null], "gone");
+  });
   await check("pictures: put in, dragged, resized, copied, deleted, undone, saved", async (eq) => {
     await fresh({ Sheet1: [[1, 2], [3, 4]] });
     // kind and place of each: cell of the corner, size in px
