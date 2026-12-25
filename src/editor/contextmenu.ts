@@ -6,6 +6,8 @@ import * as C from "./commands";
 import * as T from "./tables";
 import { AppActions, Shortcut, keyLabel } from "./keymap";
 import { schema } from "../schema";
+import { editMath, mathIsBroken, setMathLines } from "./math";
+import { isPlainHtml, pasteMarkdown } from "./mdtyping";
 import { undo, redo } from "prosemirror-history";
 import { undoDepth, redoDepth } from "prosemirror-history";
 import { requestPlainPaste, cancelPlainPaste, insertPlainText, isImageHtml } from "./editor";
@@ -14,6 +16,7 @@ export interface ContextActions extends AppActions {
   paragraphDialog(): void;
   editLink(): void;
   openLink(href: string): void;
+  say(message: string): void;
   cellShading(): void;
   insertImageFromBytes(bytes: Uint8Array, ext: string): void;
 }
@@ -27,7 +30,8 @@ export async function pasteFromClipboard(view: EditorView, plain: boolean, inser
         // A picture copied in a browser: take the picture, not the address it came from.
         if (html && !(insertImage && item.types.some((t) => t.startsWith("image/")) && isImageHtml(html))) {
           view.focus();
-          view.pasteHTML(html);
+          const text = item.types.includes("text/plain") && isPlainHtml(html) ? await (await item.getType("text/plain")).text() : "";
+          if (!text || !pasteMarkdown(view, text)) view.pasteHTML(html);
           return;
         }
         const imgType = item.types.find((t) => t.startsWith("image/"));
@@ -40,7 +44,7 @@ export async function pasteFromClipboard(view: EditorView, plain: boolean, inser
     }
     const text = await navigator.clipboard.readText();
     view.focus();
-    if (text) insertPlainText(view, text);
+    if (text && (plain || !pasteMarkdown(view, text))) insertPlainText(view, text);
   } catch {
     view.focus();
     if (plain) requestPlainPaste();
@@ -87,6 +91,23 @@ export function showContextMenu(view: EditorView, event: MouseEvent, app: Contex
       ] },
       { sep: true },
       { label: "Delete image", key: "Del", action: () => view.dispatch(view.state.tr.deleteSelection()) },
+    );
+    showMenu({ x: event.clientX, y: event.clientY }, items);
+    return true;
+  }
+
+  if (sel instanceof NodeSelection && sel.node.type === schema.nodes.math) {
+    const lines = (fit: boolean) => { if (!setMathLines(view, fit) && fit) app.say("The equation fits the page as it is."); view.focus(); };
+    items.push(
+      { label: "Edit equation…", key: "Enter", action: () => editMath(view) },
+      { label: "Break lines to fit the page", action: () => lines(true) },
+      { label: "Put on one line", disabled: !mathIsBroken(sel.node.attrs.tex), action: () => lines(false) },
+      { sep: true },
+      { label: "Cut", key: "Ctrl+X", action: () => { view.focus(); document.execCommand("cut"); } },
+      { label: "Copy", key: "Ctrl+C", action: () => { view.focus(); document.execCommand("copy"); } },
+      { label: "Copy LaTeX", action: () => { navigator.clipboard.writeText(sel.node.attrs.tex).catch(() => {}); } },
+      { sep: true },
+      { label: "Delete equation", key: "Del", action: () => { view.dispatch(view.state.tr.deleteSelection()); view.focus(); } },
     );
     showMenu({ x: event.clientX, y: event.clientY }, items);
     return true;

@@ -1,6 +1,7 @@
 // Page view: measures the rendered flow and inserts spacer decorations so
 // content jumps from one page box to the next. Print uses the same breaks
 // (the inter-page gap collapses to 0 in print CSS), so screen == paper.
+import { layoutMath } from "./math";
 import { Plugin, PluginKey, EditorState, Transaction } from "prosemirror-state";
 import { Decoration, DecorationSet, EditorView } from "prosemirror-view";
 import { DOMSerializer, Node as PMNode } from "prosemirror-model";
@@ -107,7 +108,8 @@ export function measure(view: EditorView, geom: PageGeom): MeasureResult {
 
   let inCell: { cell: number; row: number } | null = null;
 
-  const breakAt = (pos: number, rawTop: number, inline: boolean, shared = 0) => {
+  const breakAt = (pos: number, rawTop: number, inline: boolean, sharing: HTMLElement | null = null) => {
+    const shared = sharing ? collapse(sharing.previousElementSibling, sharing) : 0;
     // Something taller than a page has run over the next ones: go on after those.
     const used = rawTop - pageStart, sheets = Math.max(1, Math.ceil((used - 0.5) / geom.pageH));
     page += sheets;
@@ -119,23 +121,20 @@ export function measure(view: EditorView, geom: PageGeom): MeasureResult {
   const lineBoxes = (el: HTMLElement): LineBox[] => {
     // Collect rects of text and inline objects, skipping absolutely positioned anchors.
     const rects: DOMRect[] = [];
-    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, {
-      acceptNode: (node) => {
-        if (node.nodeType === 1) {
-          const e = node as HTMLElement;
-          if (e.classList.contains("om-abs") || e.classList.contains("om-pagebreak-label")) return NodeFilter.FILTER_REJECT;
-          if (e.tagName === "IMG" || e.classList.contains("om-shape") || e.classList.contains("om-textbox") || e.classList.contains("om-pagebreak")) return NodeFilter.FILTER_ACCEPT;
-          return NodeFilter.FILTER_SKIP;
-        }
-        return NodeFilter.FILTER_ACCEPT;
-      },
-    });
     const range = document.createRange();
-    while (walker.nextNode()) {
-      const n = walker.currentNode;
-      if (n.nodeType === 1) { const r = (n as HTMLElement).getBoundingClientRect(); if (r.height > 0) rects.push(r); }
-      else { range.selectNodeContents(n); for (const r of Array.from(range.getClientRects())) if (r.height > 0) rects.push(r); }
-    }
+    const collect = (parent: Node) => {
+      for (let n = parent.firstChild; n; n = n.nextSibling) {
+        if (n.nodeType === 3) { range.selectNodeContents(n); for (const r of Array.from(range.getClientRects())) if (r.height > 0) rects.push(r); continue; }
+        if (n.nodeType !== 1) continue;
+        const e = n as HTMLElement, c = e.classList;
+        if (c.contains("om-abs") || c.contains("om-pagebreak-label")) continue;
+        // A formula is hundreds of elements and never divided: its box is enough.
+        const math = c.contains("om-math");
+        if (math || e.tagName === "IMG" || c.contains("om-shape") || c.contains("om-textbox") || c.contains("om-pagebreak")) { const r = e.getBoundingClientRect(); if (r.height > 0) rects.push(r); }
+        if (!math) collect(e);
+      }
+    };
+    collect(el);
     const lines: LineBox[] = [];
     const arr = rects.map((r) => ({ vtop: rel(r.top), vbottom: rel(r.bottom) })).sort((a, b) => a.vtop - b.vtop);
     for (const r of arr) {
@@ -174,7 +173,7 @@ export function measure(view: EditorView, geom: PageGeom): MeasureResult {
     return null;
   };
 
-  const paginateLines = (pos: number, node: PMNode, el: HTMLElement, lines: LineBox[], shared: number) => {
+  const paginateLines = (pos: number, node: PMNode, el: HTMLElement, lines: LineBox[], sharing: HTMLElement | null) => {
     if (!lines.length) return;
     const keepLines = el.getAttribute("data-keeplines") === "1";
     let i = 0;
@@ -193,7 +192,7 @@ export function measure(view: EditorView, geom: PageGeom): MeasureResult {
       if (breakLine === i) {
         // Move the remainder (from line i) to the next page.
         if (lines[i].top > pageStart + 1) {
-          if (i === 0) breakAt(pos, lines[0].top, false, shared);
+          if (i === 0) breakAt(pos, lines[0].top, false, sharing);
           else { const bp = posOfLine(el, lines[i], pos, node); if (bp === null) return; breakAt(bp, lines[i].top, true); }
         } else if (i === 0 && stay === 0) {
           // Already at the top and the first line does not fit (taller than a page): overflow.
@@ -218,7 +217,7 @@ export function measure(view: EditorView, geom: PageGeom): MeasureResult {
         continue;
       }
       const bp = posOfLine(el, lines[breakLine], pos, node);
-      if (bp === null) { if (lines[0].top > pageStart + 1) breakAt(pos, lines[0].top, false, shared); return; }
+      if (bp === null) { if (lines[0].top > pageStart + 1) breakAt(pos, lines[0].top, false, sharing); return; }
       breakAt(bp, lines[breakLine].top, true);
       i = breakLine;
     }
@@ -256,34 +255,40 @@ export function measure(view: EditorView, geom: PageGeom): MeasureResult {
     page = endPage; pageStart = bottom - endUsed;
   };
 
+  const floats = !!dom.querySelector(".om-float-left, .om-float-right");
   const walkBlocks = (parentPos: number, parent: PMNode) => {
+    // The elements stand in the order of the blocks. view.nodeDOM() counts from the first one every
+    // time, which adds up in a long document.
+    let next: Element | null = parent === view.state.doc ? dom.firstElementChild : null;
     parent.forEach((node, offset) => {
       const pos = parentPos + offset;
-      const el = view.nodeDOM(pos) as HTMLElement | null;
+      let at = next;
+      while (at && (at as any).pmViewDesc?.node !== node) at = at.nextElementSibling;
+      const el = (at || view.nodeDOM(pos)) as HTMLElement | null;
+      if (at) next = at.nextElementSibling;
       if (!el || !(el instanceof HTMLElement)) return;
       const r = el.getBoundingClientRect();
-      const shared = collapse(el.previousElementSibling, el);
       const top = rawY(rel(r.top));
       let bottom = rawY(rel(r.bottom));
-      for (const f of Array.from(el.querySelectorAll<HTMLElement>(".om-float-left, .om-float-right"))) {
+      if (floats) for (const f of Array.from(el.querySelectorAll<HTMLElement>(".om-float-left, .om-float-right"))) {
         bottom = Math.max(bottom, rawY(rel(f.getBoundingClientRect().bottom)));
       }
       const pbb = node.type === schema.nodes.paragraph && el.getAttribute("data-pbb") === "1";
-      if ((forcedNext || pbb) && pos > 0 && top > pageStart + 1) { breakAt(pos, top, false, shared); }
+      if ((forcedNext || pbb) && pos > 0 && top > pageStart + 1) { breakAt(pos, top, false, el); }
       forcedNext = false;
       const fits = bottom <= pageStart + contentH + 0.5 && !(node.type === schema.nodes.table && el.querySelector("td .om-pagegap"));
       if (node.type === schema.nodes.paragraph) {
         // Manual page breaks split the paragraph at the break element.
         const pbPositions: number[] = [];
         node.forEach((c, off) => { if (c.type === schema.nodes.hard_break && c.attrs.kind === "page") pbPositions.push(pos + 1 + off); });
-        const pbEls = Array.from(el.querySelectorAll<HTMLElement>(".om-pagebreak"));
+        const pbEls = pbPositions.length ? Array.from(el.querySelectorAll<HTMLElement>(".om-pagebreak")) : [];
         if (pbPositions.length && pbEls.length === pbPositions.length) {
           const lines = lineBoxes(el);
           let lineFrom = 0;
           for (let i = 0; i < pbPositions.length; i++) {
             const pbTop = rawY(rel(pbEls[i].getBoundingClientRect().top));
             const seg = lines.filter((l, idx) => idx >= lineFrom && l.bottom <= pbTop + 1);
-            paginateLines(pos, node, el, seg, shared);
+            paginateLines(pos, node, el, seg, el);
             lineFrom += seg.length;
             const after = lines[lineFrom];
             // The new page starts below the mark, where the spacer goes.
@@ -292,11 +297,11 @@ export function measure(view: EditorView, geom: PageGeom): MeasureResult {
             if (after && Math.abs(after.top - pbTop) < 1 && after.bottom - after.top < 6) lineFrom++;
           }
           const rest = lines.slice(lineFrom);
-          if (rest.length) paginateLines(pos, node, el, rest, 0);
+          if (rest.length) paginateLines(pos, node, el, rest, null);
           return;
         }
         if (fits) return;
-        paginateLines(pos, node, el, lineBoxes(el), shared);
+        paginateLines(pos, node, el, lineBoxes(el), el);
         return;
       }
       if (fits) return;
@@ -309,7 +314,7 @@ export function measure(view: EditorView, geom: PageGeom): MeasureResult {
             const rr = rowEl.getBoundingClientRect();
             const rtop = rawY(rel(rr.top)), height = rowHeight(rowEl, rr);
             if (rtop + height > pageStart + contentH + 0.5) {
-              if (rowIdx === 0) { if (top > pageStart + 1) breakAt(pos, top, false, shared); }
+              if (rowIdx === 0) { if (top > pageStart + 1) breakAt(pos, top, false, el); }
               else if (rtop > pageStart + 1) breakAt(rp, rtop, false);
               if (height > contentH + 0.5) splitRow(rp, row, rowEl);
             }
@@ -318,7 +323,7 @@ export function measure(view: EditorView, geom: PageGeom): MeasureResult {
         });
         return;
       }
-      if (top > pageStart + 1) breakAt(pos, top, false, shared);
+      if (top > pageStart + 1) breakAt(pos, top, false, el);
     });
   };
 
@@ -510,9 +515,22 @@ export function paginationPlugin(opts: PaginationOptions): Plugin<PagState> {
   let lastSig = "";
   let passes = 0;
 
-  const schedule = (view: EditorView) => {
+  let waiting = 0, since = 0, cost = 0;
+  const stop = () => { if (scheduled) cancelAnimationFrame(scheduled); clearTimeout(waiting); scheduled = waiting = 0; };
+
+  /** Lay the pages out before the next frame; while someone types in a document where that takes long, in the next pause. */
+  const schedule = (view: EditorView, typing = false) => {
+    if (typing && cost > 12) {
+      if (scheduled) return;
+      const now = performance.now();
+      if (!waiting) since = now;
+      clearTimeout(waiting);
+      waiting = window.setTimeout(() => { waiting = 0; schedule(view); }, now - since > 600 ? 0 : 120);
+      return;
+    }
     if (scheduled) return;
-    scheduled = requestAnimationFrame(() => { scheduled = 0; run(view); });
+    clearTimeout(waiting); waiting = 0;
+    scheduled = requestAnimationFrame(() => { scheduled = 0; const t = performance.now(); run(view); cost = performance.now() - t; });
   };
 
   const run = (view: EditorView) => {
@@ -521,6 +539,7 @@ export function paginationPlugin(opts: PaginationOptions): Plugin<PagState> {
     if (st.mode !== "page") {
       lastSig = ""; // page mode must re-dispatch its breaks when we come back
       applyContinuous(view, sect);
+      layoutMath(view, geometry(sect).contentW);
       layoutTabs(view);
       layoutAnchors(view, null);
       if (st.breaks.length) view.dispatch(view.state.tr.setMeta(paginationKey, { breaks: [], pageCount: 1 }).setMeta("addToHistory", false));
@@ -533,6 +552,7 @@ export function paginationPlugin(opts: PaginationOptions): Plugin<PagState> {
     // Header/footer heights must be known before the body is laid out.
     ensureHFHeights(opts.pagesEl, geom, sect);
     const geom2 = applyPageStyle(view, sect);
+    layoutMath(view, geom2.contentW);
     layoutTabs(view);
     layoutAnchors(view, geom2);
     const res = measure(view, geom2);
@@ -578,9 +598,10 @@ export function paginationPlugin(opts: PaginationOptions): Plugin<PagState> {
         update(v, prev) {
           const st = paginationKey.getState(v.state)!;
           const pst = paginationKey.getState(prev)!;
-          if (v.state.doc !== prev.doc || st !== pst) schedule(v);
+          if (st !== pst && !(v.state.doc !== prev.doc && st.breaks.length === pst.breaks.length && st.mode === pst.mode)) schedule(v);
+          else if (v.state.doc !== prev.doc) schedule(v, true);
         },
-        destroy() { window.removeEventListener("resize", onResize); if (scheduled) cancelAnimationFrame(scheduled); },
+        destroy() { window.removeEventListener("resize", onResize); stop(); },
       };
     },
   });

@@ -429,27 +429,61 @@ function cutsCode(src: string, len: number): boolean {
  *   so prices ("$5 and $10") stay text; `\$` is a literal dollar. A dollar in code closes nothing.
  * - `$$…$$` display math, on its own lines or inside a paragraph.
  * - fenced code blocks tagged latex / math / tex render as display math.
- * `\[…\]` and `\(…\)` are deliberately not math: in Markdown they are escaped brackets.
+ * - `\[…\]` as a block of its own and `\(…\)`, if there is TeX in them: otherwise they are escaped brackets.
  */
+const TEXISH = /[\\^_=]/;
+const blockMath = (src: string) => { const m = /^[ \t]{0,3}\$\$([\s\S]+?)\$\$[ \t]*(?:\n+|$)/.exec(src); return m && m[1].trim() ? m : null; };
+const bracketMath = (src: string) => { const m = /^[ \t]{0,3}\\\[((?:(?!\n[ \t]*\n)[\s\S])+?)\\\][ \t]*(?:\n+|$)/.exec(src); return m && TEXISH.test(m[1]) ? m : null; };
+/** The first line of this paragraph, after its own first one, where a block of ours really begins: the paragraph ends there. */
+function lineWhere(src: string, sign: string, is: (rest: string) => unknown): number | undefined {
+  const blank = src.search(/\n[ \t]*(\n|$)/), end = blank < 0 ? src.length : blank;
+  for (let i = src.indexOf("\n"); i >= 0 && i < end; i = src.indexOf("\n", i + 1)) {
+    if (sign ? src.slice(i + 1, i + 5 + sign.length).trimStart().startsWith(sign) : /^[ \t]{0,3}[<\\]/.test(src.slice(i + 1, i + 5))) if (is(src.slice(i + 1))) return i + 1;
+  }
+  return undefined;
+}
+const PAGE_BREAK = /^[ \t]{0,3}(?:<!--[ \t]*(?:page[ -]?break|new[ -]?page)[ \t]*-->|\\(?:newpage|pagebreak|clearpage)(?:\{\})?|<div class="page-?break"[^>]*>\s*<\/div>|<page-?break[ \t]*\/?>)[ \t]*(?:\n+|$)/i;
 const md = new Marked({ gfm: true, breaks: false }, {
   extensions: [
     {
       name: "blockMath",
       level: "block",
-      start(src: string) { const i = src.search(/(^|\n)[ \t]{0,3}\$\$/); return i < 0 ? undefined : i + (src[i] === "\n" ? 1 : 0); },
+      start: (src: string) => lineWhere(src, "$$", blockMath),
       tokenizer(src: string) {
-        const m = /^[ \t]{0,3}\$\$([\s\S]+?)\$\$[ \t]*(?:\n+|$)/.exec(src);
-        if (!m || !m[1].trim()) return undefined;
+        const m = blockMath(src);
+        if (!m) return undefined;
         return { type: "blockMath", raw: m[0], tex: m[1].trim(), fence: /^\s*\n/.test(m[1]) ? "$$\n" : "$$" };
       },
       renderer(t: any) { return mathHtml(t.tex, true, t.fence, true); },
     },
     {
+      // The way LaTeX itself, and chats, write a formula on its own: \[ and \] with TeX between them.
+      name: "bracketMath",
+      level: "block",
+      start: (src: string) => lineWhere(src, "\\[", bracketMath),
+      tokenizer(src: string) {
+        const m = bracketMath(src);
+        if (!m) return undefined;
+        return { type: "bracketMath", raw: m[0], tex: m[1].trim() };
+      },
+      renderer(t: any) { return mathHtml(t.tex, true, "$$\n", true); },
+    },
+    {
+      // Marks for a new page, as different programs write them.
+      name: "pageBreak",
+      level: "block",
+      start: (src: string) => lineWhere(src, "", (s) => PAGE_BREAK.exec(s)),
+      tokenizer(src: string) { const m = PAGE_BREAK.exec(src); return m ? { type: "pageBreak", raw: m[0] } : undefined; },
+      renderer() { return '<div style="page-break-after: always"></div>'; },
+    },
+    {
       name: "inlineMath",
       level: "inline",
-      start(src: string) { const i = src.indexOf("$"); return i < 0 ? undefined : i; },
+      start(src: string) { const i = src.search(/\$|\\\(/); return i < 0 ? undefined : i; },
       tokenizer(src: string) {
         if ((this as any).lexer.state.inRawBlock) return undefined;   // between <code> tags
+        const b = /^\\\(((?:\\(?!\))[\s\S]|[^\\\n]|\n(?!\s*\n))+?)\\\)/.exec(src);
+        if (b && TEXISH.test(b[1]) && !cutsCode(src, b[0].length)) return { type: "inlineMath", raw: b[0], tex: b[1].trim(), display: false };
         let m = /^\$\$((?:\\[\s\S]|[^\\$])+?)\$\$/.exec(src);
         if (m && !cutsCode(src, m[0].length)) return { type: "inlineMath", raw: m[0], tex: m[1].trim(), display: true };
         m = INLINE_MATH[0].exec(src) || INLINE_MATH[1].exec(src);
@@ -705,7 +739,7 @@ export function docToMarkdown(doc: PMNode, resolveImage: ResolveImage, source?: 
       else if (t === "tab") add("\t", { ...fmt, code: "" });
       else if (t === "hard_break") add("", { ...fmt, link: "", code: "" }, "\n");
       else if (t === "image") add("", { ...NO_FMT, link: fmt.link }, image(n));
-      else if (t === "math") add("", { ...fmt, code: "" }, n.attrs.display ? `$$${n.attrs.tex}$$` : `$${n.attrs.tex}$`);
+      else if (t === "math") { const tex = String(n.attrs.tex).replace(/\s*\n\s*/g, "\n"); add("", { ...fmt, code: "" }, n.attrs.display ? `$$${tex}$$` : `$${tex}$`); }
       else if (t === "opaque_inline") { if (String(n.attrs.field || "").startsWith(RAW_MD)) add("", NO_FMT, n.attrs.field.slice(RAW_MD.length)); else if (n.attrs.text) add(n.attrs.text, fmt); }
       else if (t === "textbox") n.forEach((b) => { if (isPara(b)) { segs.push(...segsOf(b.content.content as PMNode[], b, image)); add(" ", NO_FMT); } });
     }
@@ -761,7 +795,7 @@ export function docToMarkdown(doc: PMNode, resolveImage: ResolveImage, source?: 
         for (let i = from; i < to; i++) {
           const s = segs[i];
           // `\|` cannot stand between backticks in a table.
-          out += s.raw === "\n" ? brk(i) : s.raw !== undefined ? s.raw : s.fmt.code ? codeSpan(s.text, level > 1 || !!o.cell && s.text.includes("\\|")) : text(s, starts[i]);
+          out += s.raw === "\n" ? brk(i) : s.raw !== undefined ? (o.cell ? s.raw.replace(/\n/g, " ") : s.raw) : s.fmt.code ? codeSpan(s.text, level > 1 || !!o.cell && s.text.includes("\\|")) : text(s, starts[i]);
         }
         return out;
       }

@@ -1,6 +1,6 @@
 // OfficeMini application shell: menus, file handling, editor wiring.
 import { EditorView } from "prosemirror-view";
-import { EditorState, NodeSelection, TextSelection } from "prosemirror-state";
+import { EditorState, NodeSelection, TextSelection, Transaction } from "prosemirror-state";
 import { Node as PMNode } from "prosemirror-model";
 import { selectAll } from "prosemirror-commands";
 import { undo, redo } from "prosemirror-history";
@@ -28,6 +28,7 @@ import { showDialog, linkDialog, tableDialog, pageSetupDialog, paragraphDialog, 
 import { imageSize } from "./docx/images";
 import { twipsToPx } from "./docx/units";
 import { setPrintPageSize, printDocument } from "./print";
+import { setMarkdown } from "./editor/mdtyping";
 import { ensureKatex, docHasMath, onMathReady, setMathDialog, insertMathCmd } from "./editor/math";
 import { applyReading, READING_THEMES, READING_FONTS, ReadingSettings } from "./ui/reading";
 import { isDarkMode } from "./docx/props";
@@ -1074,23 +1075,25 @@ function leaveSourceView() {
   app.loading = true;
   // Text that was only looked at leaves the document, its undo steps and its pictures as they are.
   const changed = ta.value !== lastSourceText;
+  // The page has to be on screen before anything in it can be scrolled to.
+  app.source = false;
+  $("workspace").classList.remove("source");
+  $("toolbar").classList.remove("disabled");
   try {
     const v = view();
     const tr = v.state.tr;
     if (changed) {
       const { doc, source } = isTxt() ? { doc: textToDoc(ta.value), source: null } : parseMarkdown(ta.value);
       if (source) app.md = [source, ...app.md].slice(0, 5);
-      // Replace the content in one undoable step (keeps history and plugin state).
-      tr.replaceWith(0, v.state.doc.content.size, doc.content);
+      // Replace what is different in one undoable step (keeps history and plugin state).
+      replaceBlocks(tr, doc);
     }
     let pos = 1;
     if (blockIndex < tr.doc.childCount) { pos = 0; for (let i = 0; i < blockIndex; i++) pos += tr.doc.child(i).nodeSize; pos += 1; }
     tr.setSelection(TextSelection.near(tr.doc.resolve(Math.min(pos, tr.doc.content.size))));
-    v.dispatch(tr.scrollIntoView());
+    v.dispatch(tr);
   } finally { app.loading = false; }
-  app.source = false;
-  $("workspace").classList.remove("source");
-  $("toolbar").classList.remove("disabled");
+  showCaret();
   if (changed && !isTxt()) {
     fillImages(new Map(sourceImages));
     loadImages(F.dirname(app.path || ""));   // pictures added in the text
@@ -1099,6 +1102,29 @@ function leaveSourceView() {
   updateStatus();
 }
 let lastSourceText = "";
+
+/** Make `tr` hold the blocks of `doc`, leaving those at the beginning and the end that are the same. */
+function replaceBlocks(tr: Transaction, doc: PMNode) {
+  const old = tr.doc, max = Math.min(old.childCount, doc.childCount);
+  let a = 0, b = 0, from = 0, to = old.content.size;
+  while (a < max && old.child(a).eq(doc.child(a))) from += old.child(a++).nodeSize;
+  while (b < max - a && old.child(old.childCount - 1 - b).eq(doc.child(doc.childCount - 1 - b))) to -= old.child(old.childCount - 1 - b++).nodeSize;
+  const blocks: PMNode[] = [];
+  for (let i = a; i < doc.childCount - b; i++) blocks.push(doc.child(i));
+  if (from < to || blocks.length) tr.replaceWith(from, to, blocks);
+}
+
+/** Scroll the caret into the upper third of the window, once the pages stand. */
+function showCaret() {
+  const go = () => {
+    if (app.source) return;
+    const box = $("workspace"), at = view().coordsAtPos(view().state.selection.from), r = box.getBoundingClientRect();
+    if (at.top < r.top + 40 || at.bottom > r.bottom - 40) box.scrollTop += at.top - r.top - r.height / 3;
+  };
+  go();
+  // The page breaks are put in after this frame and move the text down.
+  requestAnimationFrame(() => requestAnimationFrame(go));
+}
 
 function toggleSourceView() {
   if (app.source) { leaveSourceView(); return; }
@@ -1216,6 +1242,7 @@ const actions: ContextActions = {
   paragraphDialog: () => { showParagraphDialog(); },
   editLink: () => { insertLink(); },
   openLink: (href) => { openLink(href); },
+  say: (message) => { app.status?.flash(message); },
   cellShading: () => cellShadingPopup(),
   insertImageFromBytes: (bytes, ext) => { insertImageBytes(bytes, ext); },
   toggleTheme: () => toggleTheme(),
@@ -1582,6 +1609,7 @@ async function boot() {
   });
   app.handle = handle;
   setMathDialog(mathDialog);
+  setMarkdown((text) => (app.kind === "md" && !isTxt() ? parseMarkdown(text).doc : null), () => { loadImages(F.dirname(app.path || "")); });
   setImageBytes(mediaBytes);
   onDialogClosed(() => { if (app.source) sourceTextarea().focus(); else view().focus(); });
   claimRecovery(() => app.recoveryId);

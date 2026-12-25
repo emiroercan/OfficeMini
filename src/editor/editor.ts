@@ -37,6 +37,7 @@ import { numberingPlugin } from "./lists";
 import { findPlugin } from "./find";
 import { paginationPlugin } from "./pagination";
 import { MathView } from "./math";
+import { isPlainHtml, markdownTyping, pasteMarkdown } from "./mdtyping";
 import { ImageView } from "./nodeviews";
 import { normalizeHtml, htmlParser } from "../md/markdown";
 
@@ -209,6 +210,7 @@ function pastePlugin() {
         const html = cd.getData("text/html");
         if (!plain && html && /data-pm-slice/.test(html)) return pasteBlocks(view, slice, own);
         const text = cd.getData("text/plain");
+        if (!plain && text && (!html || isPlainHtml(html)) && pasteMarkdown(view, text)) return true;
         if (plain || !html) {
           if (!text) return false;
           insertPlainText(view, text);
@@ -299,6 +301,7 @@ export interface EditorHandle {
 export function createEditor(doc: PMNode, opts: EditorOptions): EditorHandle {
   const list = shortcuts(opts.actions);
   const plugins = () => [
+    markdownTyping(),   // before the keymap: Enter after "---" makes a rule
     ...buildKeymap(list),
     history({ depth: 500, newGroupDelay: 400 }),
     columnResizing({ cellMinWidth: 16, defaultCellMinWidth: 40, View: OMTableView as any }),

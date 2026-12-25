@@ -448,19 +448,30 @@ export function isInTable(state: EditorState): boolean {
   return state.selection instanceof CellSelection;
 }
 
+/** Counts of blocks that did not change since: only the paragraph being typed in is read again. */
+const counted = new WeakMap<PMNode, { words: number; chars: number }>();
+
 /** Word count of the document body. */
 export function countWords(doc: PMNode): { words: number; chars: number } {
+  const known = counted.get(doc);
+  if (known) return known;
   let words = 0, chars = 0;
-  doc.descendants((node) => {
-    if (!node.isTextblock) return true;
+  if (doc.type === schema.nodes.doc) doc.forEach((b) => { const c = countWords(b); words += c.words; chars += c.chars; });
+  else visit(doc, (node) => {
     // Per paragraph: a word that is half bold is still one word.
     let t = "";
     node.forEach((n) => { if (n.isText) { t += n.text; chars += n.text!.length; } else if (n.attrs.kind !== "marker") t += " "; });
     const m = t.match(/[^\s\u00a0]+/g);
     if (m) words += m.length;
-    return true;   // text boxes
   });
-  return { words, chars };
+  const n = { words, chars };
+  counted.set(doc, n);
+  return n;
+}
+/** Every textblock in `node`, itself included; text boxes stand inside paragraphs. */
+function visit(node: PMNode, f: (n: PMNode) => void) {
+  if (node.isTextblock) f(node);
+  node.descendants((n) => { if (n.isTextblock) f(n); return true; });
 }
 
 export function docHasContent(doc: PMNode): boolean {

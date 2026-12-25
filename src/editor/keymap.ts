@@ -8,7 +8,7 @@ import { goToNextCell, addRowAfter, deleteTable, CellSelection } from "prosemirr
 import { EditorView } from "prosemirror-view";
 import * as C from "./commands";
 import { schema } from "../schema";
-import { insertMathCmd, editSelectedMath } from "./math";
+import { insertMathCmd, editSelectedMath, breakSelectedMath } from "./math";
 import { getFind } from "./find";
 
 export const isMac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
@@ -146,7 +146,7 @@ export function shortcuts(actions: AppActions): Shortcut[] {
     { id: "h2", keys: ["Mod-Alt-2"], label: "Heading 2", group: "Paragraph", command: C.setParaStyle("Heading2") },
     { id: "h3", keys: ["Mod-Alt-3"], label: "Heading 3", group: "Paragraph", command: C.setParaStyle("Heading3") },
     // Insert
-    { id: "linebreak", keys: ["Shift-Enter"], label: "Line break", group: "Insert", command: C.insertLineBreak },
+    { id: "linebreak", keys: ["Shift-Enter"], label: "Line break", group: "Insert", command: chainCommands(breakSelectedMath, C.insertLineBreak) },
     { id: "pagebreak", keys: ["Mod-Enter"], label: "Page break", group: "Insert", command: C.insertPageBreak },
     { id: "link", keys: ["Mod-k"], label: "Insert link…", group: "Insert", command: A("insertLink") },
     { id: "image", keys: ["Mod-Shift-i"], label: "Insert image…", group: "Insert", command: A("insertImage") },

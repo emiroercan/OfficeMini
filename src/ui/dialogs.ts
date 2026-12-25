@@ -7,7 +7,9 @@ import { twipsToPt, ptToTwips } from "../docx/units";
 export { showDialog, closeDialog, promptDialog } from "./dialog-core";
 export type { DialogButton } from "./dialog-core";
 import { showDialog, closeDialog } from "./dialog-core";
-import { ensureKatex, renderTex } from "../editor/math";
+import { ensureKatex, renderTex, texWidth } from "../editor/math";
+import { breakBefore, fitLines, isBroken, markedOperator, markOperators, oneLine, Op, operators, toggleBreak } from "../editor/texbreak";
+import { textareaInsert } from "../editor/find";
 
 /** `fixedText`: the link goes on what is selected, whose text stays. */
 export function linkDialog(href: string, text: string, fixedText: boolean): Promise<{ href: string; text: string } | null> {
@@ -182,37 +184,67 @@ export function readingColorsDialog(paper: string, text: string): Promise<{ pape
 }
 
 /** Edit a LaTeX formula with a live preview. Ctrl+Enter inserts; Enter makes a new line. */
-export function mathDialog(tex: string, display: boolean): Promise<{ tex: string; display: boolean } | null> {
+/** `width`: room for a formula on the page, in the em of its font. */
+export function mathDialog(tex: string, display: boolean, width = 38): Promise<{ tex: string; display: boolean } | null> {
   return new Promise((resolve) => {
-    const input = el("textarea", { rows: "4", spellcheck: "false", placeholder: "e.g.  \\frac{a}{b} + \\sqrt{x^2 + y^2}", class: "math-src" }) as HTMLTextAreaElement;
+    const input = el("textarea", { rows: "5", spellcheck: "false", placeholder: "e.g.  \\frac{a}{b} + \\sqrt{x^2 + y^2}", class: "math-src" }) as HTMLTextAreaElement;
     input.value = tex;
     const disp = el("input", { type: "checkbox" }) as HTMLInputElement;
     disp.checked = display;
     const preview = el("div", { class: "math-preview" });
+    const button = (label: string, title: string, f: () => void) => { const b = el("button", { type: "button", class: "btn", title }, label) as HTMLButtonElement; b.addEventListener("click", f); return b; };
+    let ops: Op[] = [];
     const paint = () => {
-      const v = input.value.trim();
-      if (!v) { preview.textContent = "Preview"; preview.classList.add("empty"); return; }
-      preview.classList.remove("empty");
-      renderTex(preview, v, disp.checked);
+      const v = input.value;
+      const some = !!v.trim();
+      preview.classList.toggle("empty", !some);
+      fit.disabled = here.disabled = !some; one.disabled = !isBroken(v);
+      if (!some) { preview.textContent = "Preview"; return; }
+      ops = disp.checked ? operators(v) : [];
+      if (!renderTex(preview, ops.length ? markOperators(v, ops) : v, disp.checked)) return;
+      if (ops.length && preview.querySelector(".katex-error")) { ops = []; renderTex(preview, v, disp.checked); }
+      if (!ops.length) return;
+      for (const e of Array.from(preview.querySelectorAll<HTMLElement>("[style*=color]"))) {
+        const i = markedOperator(e);
+        if (i === null || !ops[i]) continue;
+        e.style.color = ""; e.classList.add("math-op"); e.dataset.op = String(i);
+        e.title = ops[i].first ? "Click to join this line to the one above" : "Click to begin a new line here";
+      }
     };
+    /** Put changed source in the box the way typing does, so that Ctrl+Z takes it back. */
+    const change = (v: string, caret = v.length) => { if (v !== input.value) { textareaInsert(input, 0, input.value.length, v); disp.checked = true; } input.setSelectionRange(caret, caret); paint(); };
+    const lineHere = () => {
+      // At an operator the line is set behind the "="; anywhere else the break goes in as it is.
+      const at = input.selectionStart, v = input.value, o = operators(v).find((k) => !k.first && k.at >= at && !v.slice(at, k.at).trim());
+      if (o) change(breakBefore(v, o.at));
+      else { textareaInsert(input, at, input.selectionEnd, " \\\\\n"); paint(); }
+      input.focus();
+    };
+    const here = button("Line break", "New line at the cursor (Shift+Enter)", lineHere);
+    const fit = button("Fit to page", "Begin new lines so that the equation fits the width of the page", () => change(fitLines(input.value, texWidth, width)));
+    const one = button("One line", "Take all line breaks out", () => change(oneLine(input.value)));
+    preview.addEventListener("click", (e) => { const op = (e.target as HTMLElement).closest<HTMLElement>(".math-op"); if (op) change(toggleBreak(input.value, ops[+op.dataset.op!].at)); });
     let t = 0;
     input.addEventListener("input", () => { clearTimeout(t); t = window.setTimeout(paint, 60); });
     disp.addEventListener("change", paint);
     let done = false;
     const ok = () => { done = true; resolve({ tex: input.value, display: disp.checked }); };
     input.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); e.stopPropagation(); ok(); closeDialog(); }
+      if (e.key !== "Enter") return;
+      if (e.ctrlKey || e.metaKey) { e.preventDefault(); e.stopPropagation(); ok(); closeDialog(); }
+      else if (e.shiftKey) { e.preventDefault(); e.stopPropagation(); lineHere(); }
     });
     ensureKatex().then(paint);
     paint();
     showDialog(tex ? "Edit equation" : "Insert equation", el("div", null,
       el("label", null, "LaTeX"), input,
       el("label", { class: "check" }, disp, " Display (centered on its own line)"),
+      el("div", { class: "math-lines" }, here, fit, one, el("span", null, "or click + − = in the preview")),
       preview,
-      el("div", { class: "hint" }, "Ctrl+Enter to insert. In Markdown files this is written as $…$ or $$…$$."),
+      el("div", { class: "hint" }, "Ctrl+Enter to insert, Shift+Enter for a line break. In Markdown files this is written as $…$ or $$…$$."),
     ), [
       { label: "Cancel" },
       { label: tex ? "Update" : "Insert", primary: true, action: ok },
-    ], { onClose: () => { if (!done) resolve(null); }, width: "560px" });
+    ], { onClose: () => { if (!done) resolve(null); }, width: "640px" });
   });
 }

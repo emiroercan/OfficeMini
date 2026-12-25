@@ -445,13 +445,29 @@ html[data-theme="dark"] .page-hf img { filter: brightness(.92); }
 /* ---------------------------------------------------------------------------
    LaTeX math (KaTeX). Formulas inherit the paragraph's color, so dark mode and the
    Markdown reading themes apply to them too. */
-.om-math { display: inline-block; cursor: default; border-radius: 3px; padding: 0 1px; font-size: 1.1em; line-height: normal; text-indent: 0; }
+.om-math { display: inline; cursor: default; border-radius: 3px; padding: 0 1px; font-size: 1.1em; line-height: normal; text-indent: 0; }
 .om-math:hover { background: rgba(26,115,232,.07); }
 .om-math.om-math-display { display: inline-block; max-width: 100%; vertical-align: middle; padding: .3em 2px; }
 .om-math .katex-display { margin: 0; }
+/* KaTeX puts what stands between two operators in a .base: a formula that is too wide goes on in the next line there. */
+.om-math { max-width: 100%; }
+.om-math .katex-display > .katex { white-space: normal; }
+.om-math .katex-display > .katex > .katex-html > .base { margin: .12em 0; }
+.math-ruler { position: absolute; left: -9999px; top: 0; visibility: hidden; width: max-content; font-size: 100px; white-space: nowrap; }
+.math-ruler .katex-display { margin: 0; }
+/* KaTeX lays empty boxes over the formula; clicks are meant for the operators below them. */
+.math-preview .katex * { pointer-events: none; }
+.math-preview .katex .math-op { pointer-events: auto; }
+.math-op { cursor: pointer; border-radius: 3px; background: rgba(26,115,232,.12); box-shadow: 0 0 0 .12em rgba(26,115,232,.12); }
+.math-op:hover { background: rgba(26,115,232,.35); box-shadow: 0 0 0 .16em rgba(26,115,232,.35); }
+.dialog .math-lines { display: flex; align-items: center; gap: 6px; margin-top: 10px; color: var(--ui-muted); font-size: 12px; }
+.dialog .math-lines button { padding: 4px 10px; font-size: 12px; }
+.dialog .math-lines button:hover:not(:disabled) { background: var(--ui-hover); }
+.dialog .math-lines button:disabled { opacity: .45; }
 .om-math .katex-error { font-family: Consolas, "DejaVu Sans Mono", monospace; font-size: .85em; }
 .dialog textarea.math-src { width: 100%; box-sizing: border-box; font-family: Consolas, "DejaVu Sans Mono", monospace; font-size: 13px; resize: vertical; }
-.dialog .math-preview { margin-top: 10px; min-height: 56px; padding: 10px; border: 1px solid var(--ui-border); border-radius: 6px; background: var(--ui-input); overflow-x: auto; display: flex; align-items: center; justify-content: center; font-size: 1.15em; }
+.dialog .math-preview { margin-top: 10px; min-height: 56px; padding: 10px; border: 1px solid var(--ui-border); border-radius: 6px; background: var(--ui-input); max-height: 40vh; overflow: auto; font-size: 1.15em; text-align: center; }
+.dialog .math-preview .katex-display { margin: .3em 0; }
 .dialog .math-preview.empty { color: var(--ui-muted); font-size: 12px; }
 .dialog label.check { display: flex; align-items: center; gap: 6px; margin-top: 8px; }
 .dialog .hint { margin-top: 8px; color: var(--ui-muted); font-size: 12px; }
