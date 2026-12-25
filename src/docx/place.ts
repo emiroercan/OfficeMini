@@ -24,6 +24,25 @@ export function placeDrawing(root: Element, wrap: Wrap | null) {
   if (shape) placeVml(shape, wrap);
 }
 
+/** Another picture, other edges, another description in the drawing of a picture. */
+export function editPicture(root: Element, e: { embed?: string; crop?: { l: number; t: number; r: number; b: number } | null; alt?: string; name?: string }) {
+  const fill = descendant(root, NS.pic, "blipFill"), blip = child(fill, NS.a, "blip"), box = descendants(root, NS.wp, "anchor")[0] || descendants(root, NS.wp, "inline")[0];
+  if (e.embed) {
+    if (blip) { for (const n of ["embed", "link"]) blip.removeAttributeNS(NS.r, n); blip.setAttributeNS(NS.r, "r:embed", e.embed); child(blip, NS.a, "extLst")?.remove(); }   // the extension names the drawing an SVG was made from
+    else { const data = descendant(root, NS.v, "imagedata"); if (data) { data.setAttributeNS(NS.r, "r:id", e.embed); for (const n of ["cropleft", "croptop", "cropright", "cropbottom"]) data.removeAttribute(n); } }
+  }
+  if (e.crop !== undefined && fill) {
+    child(fill, NS.a, "srcRect")?.remove();
+    if (e.crop) {
+      const r = fill.ownerDocument!.createElementNS(NS.a, "a:srcRect");
+      for (const k of ["l", "t", "r", "b"] as const) if (e.crop[k]) r.setAttribute(k, String(Math.round(e.crop[k] * 100000)));
+      fill.insertBefore(r, blip ? blip.nextSibling : fill.firstChild);
+    }
+  }
+  if (e.alt !== undefined) { const p = child(box || null, NS.wp, "docPr"), s = p ? null : vmlShape(root); if (p) { if (e.alt) p.setAttribute("descr", e.alt); else p.removeAttribute("descr"); } if (s) s.setAttribute("alt", e.alt); }
+  if (box) dropFallback(box);
+}
+
 /** The older form of the same drawing would now say something else. It may be left out. */
 function dropFallback(box: Element) {
   for (let e = box.parentElement; e; e = e.parentElement) if (e.localName === "AlternateContent") for (const f of children(e, NS.mc, "Fallback")) f.remove();

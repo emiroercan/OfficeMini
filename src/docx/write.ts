@@ -6,11 +6,11 @@ import { schema, SectProps } from "../schema";
 import { NS, parseXml, child, children, wattr, serialize, escapeXml, escapeXmlText, NO_BREAK_HYPHEN, SOFT_HYPHEN } from "./xml";
 import { Package, parseRels, resolveTarget, mimeForExt, Relationship, REL_TYPES } from "./zip";
 import { ctx, NumLevel, AbstractNum, NumDef } from "./styles";
-import { parsePPr, parseRPr, parseTcPr, parseTblPr, ParaProps, RunProps, CellProps, TableProps, Border } from "./props";
+import { parsePPr, parseRPr, parseTcPr, parseTrPr, parseTblPr, ParaProps, RunProps, RowProps, CellProps, TableProps, Border } from "./props";
 import { pxToEmu, pxToTwips, fmt } from "./units";
 import { parseSectPr, enclose, LoadedDoc, SdtInfo } from "./parse";
 import { TableMap } from "prosemirror-tables";
-import { placeDrawing, sizeBox } from "./place";
+import { editPicture, placeDrawing, sizeBox } from "./place";
 
 const PPR_ORDER = ["pStyle", "keepNext", "keepLines", "pageBreakBefore", "framePr", "widowControl", "numPr", "suppressLineNumbers", "pBdr", "shd", "tabs", "suppressAutoHyphens", "kinsoku", "wordWrap", "overflowPunct", "topLinePunct", "autoSpaceDE", "autoSpaceDN", "bidi", "adjustRightInd", "snapToGrid", "spacing", "ind", "contextualSpacing", "mirrorIndents", "suppressOverlap", "jc", "textDirection", "textAlignment", "textboxTightWrap", "outlineLvl", "divId", "cnfStyle", "rPr", "sectPr", "pPrChange"];
 const RPR_ORDER = ["rStyle", "rFonts", "b", "bCs", "i", "iCs", "caps", "smallCaps", "strike", "dstrike", "outline", "shadow", "emboss", "imprint", "noProof", "snapToGrid", "vanish", "webHidden", "color", "spacing", "w", "kern", "position", "sz", "szCs", "highlight", "u", "effect", "bdr", "shd", "fitText", "vertAlign", "rtl", "cs", "em", "lang", "eastAsianLayout", "specVanish", "oMath", "rPrChange"];
@@ -600,14 +600,22 @@ export class DocxWriter {
     return this.frag.ser(el);
   }
 
-  private imageXml(node: PMNode): string { return this.placed(this.plainImageXml(node), node.attrs); }
+  private imageXml(node: PMNode): string { return this.placed(this.repainted(this.plainImageXml(node), node.attrs), node.attrs); }
+  /** The drawing with the picture, edges and description given to it here. */
+  private repainted(xml: string, a: { [k: string]: any }): string {
+    const e = a.edited || {}, fresh = !a.raw && a.crop;
+    if (!xml || !fresh && !(a.raw && (e.crop || e.media || e.alt))) return xml;
+    const el = this.frag.parse(xml);
+    editPicture(el, { ...(a.raw && e.media && a.media ? { embed: this.mediaRel(a.media) } : {}), ...(fresh || e.crop ? { crop: a.crop } : {}), ...(a.raw && e.alt ? { alt: a.alt || "" } : {}) });
+    return this.frag.ser(el);
+  }
 
   private plainImageXml(node: PMNode): string {
     const a = node.attrs;
     const cx = pxToEmu(a.w), cy = pxToEmu(a.h);
     if (a.raw) {
       let raw: string = a.raw;
-      if (a.origW !== null && (Math.abs(a.w - a.origW) > 0.5 || Math.abs(a.h - a.origH) > 0.5)) {
+      if (a.edited?.size || a.origW !== null && (Math.abs(a.w - a.origW) > 0.5 || Math.abs(a.h - a.origH) > 0.5)) {
         const sized = (tag: string) => tag.replace(/\bcx="[^"]*"/, `cx="${cx}"`).replace(/\bcy="[^"]*"/, `cy="${cy}"`);
         raw = raw.replace(/<wp:extent\b[^>]*>/, sized);
         raw = raw.replace(/<a:ext\b[^>]*\bc[xy]="[^>]*>/, sized);
@@ -702,7 +710,7 @@ export class DocxWriter {
       for (const [c] of Array.from(pending.entries()).sort((a, b) => a[0] - b[0])) {
         if (c >= col) { col = c; emitPending(); }
       }
-      done(`<w:tr>${row.attrs.tblPrEx || ""}${this.buildTrPr(row.attrs.trPr, gaps)}${this.inSdts(cells)}</w:tr>`);
+      done(`<w:tr>${row.attrs.tblPrEx || ""}${this.buildTrPr(row.attrs.trPr, gaps, row.attrs.props as RowProps)}${this.inSdts(cells)}</w:tr>`);
     });
     const gridXml = grid.slice(0, map.width).map((w) => `<w:gridCol w:w="${w}"/>`).join("");
     return `<w:tbl>${this.buildTblPr(node.attrs.tblPr, props)}<w:tblGrid>${gridXml}</w:tblGrid>${this.inSdts(rows)}</w:tbl>`;
@@ -755,9 +763,12 @@ export class DocxWriter {
   }
 
   /** Row properties, with w:gridBefore/w:gridAfter as wide as the gaps are now. */
-  private buildTrPr(raw: string | null, gaps: { before: number; after: number }): string {
-    if (!raw || !/gridBefore|gridAfter/.test(raw)) return raw || "";
-    const el = this.frag.parse(raw);
+  private buildTrPr(raw: string | null, gaps: { before: number; after: number }, cur: RowProps): string {
+    const was = raw ? parseTrPr(this.frag.parse(raw)) : {}, sized = (cur.height || null) !== (was.height || null), header = !!cur.header !== !!was.header;
+    if (!sized && !header && (!raw || !/gridBefore|gridAfter/.test(raw))) return raw || "";
+    const el = this.frag.parse(raw || "<w:trPr/>");
+    if (sized) { const h = setChild(el, "trHeight", TRPR_ORDER, !cur.height); if (h && cur.height) { setW(h, "val", cur.height); setW(h, "hRule", cur.hRule || "atLeast"); } }
+    if (header) setChild(el, "tblHeader", TRPR_ORDER, !cur.header);
     for (const [name, widthName, span] of [["gridBefore", "wBefore", gaps.before], ["gridAfter", "wAfter", gaps.after]] as const) {
       const c = child(el, NS.w, name);
       if (!c || parseInt(wattr(c, "val") || "0", 10) === span) continue;
@@ -804,6 +815,16 @@ export class DocxWriter {
       else { const sh = setChild(el, "shd", O)!; setW(sh, "val", "clear"); setW(sh, "color", "auto"); setW(sh, "fill", cur.shd); }
     }
     if ((cur.vAlign ?? null) !== (orig.vAlign ?? null)) setValEl(el, "vAlign", O, cur.vAlign ?? null);
+    if (cur.borders && JSON.stringify(cur.borders) !== JSON.stringify(orig.borders)) {
+      const tb = setChild(el, "tcBorders", O)!;
+      for (const [i, name] of (["top", "left", "bottom", "right"] as const).entries()) {
+        const b = cur.borders[name], old = child(tb, NS.w, name) || (name === "left" ? child(tb, NS.w, "start") : name === "right" ? child(tb, NS.w, "end") : null);
+        if (!b || JSON.stringify(b) === JSON.stringify(orig.borders?.[name])) continue;
+        const e = borderEl(el.ownerDocument!, name, b);
+        // The others of a cell (its inner lines, its diagonals) come after these four.
+        if (old) tb.replaceChild(e, old); else tb.insertBefore(e, children(tb, NS.w).find((c) => { const at = ["top", "left", "bottom", "right"].indexOf(c.localName === "start" ? "left" : c.localName === "end" ? "right" : c.localName); return at < 0 || at > i; }) || null);
+      }
+    }
     return this.frag.ser(el);
   }
 }

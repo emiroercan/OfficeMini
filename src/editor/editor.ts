@@ -40,6 +40,7 @@ import { MathView } from "./math";
 import { isPlainHtml, markdownTyping, pasteMarkdown } from "./mdtyping";
 import { ImageView, TextboxView } from "./nodeviews";
 import { grab } from "./floats";
+import { picturePlugin } from "./pictures";
 import { normalizeHtml, htmlParser } from "../md/markdown";
 
 export interface EditorOptions {
@@ -50,6 +51,20 @@ export interface EditorOptions {
   onPages: (count: number) => void;
   onContextMenu: (view: EditorView, event: MouseEvent) => boolean;
   openLink: (href: string) => void;
+  /** Can the edges of a picture be cut off? A Markdown file has no place for that. */
+  crops?: () => boolean;
+}
+
+/** What is typed in an empty paragraph looks as the paragraph says (Word: the format of its mark). */
+function emptyParagraphFormat(): Plugin {
+  return new Plugin({
+    appendTransaction(_trs, _old, state) {
+      const { $from, empty } = state.selection, p = $from.parent;
+      if (!empty || state.storedMarks || p.type !== schema.nodes.paragraph || p.content.size) return null;
+      const props = (p.attrs.props as { rPr?: object | null }).rPr;
+      return props && Object.keys(props).length ? state.tr.setStoredMarks([schema.marks.rpr.create({ xml: null, props })]) : null;
+    },
+  });
 }
 
 export const pastePlainKey = new PluginKey("pastePlain");
@@ -303,6 +318,7 @@ export function createEditor(doc: PMNode, opts: EditorOptions): EditorHandle {
   const list = shortcuts(opts.actions);
   const plugins = () => [
     markdownTyping(),   // before the keymap: Enter after "---" makes a rule
+    picturePlugin(opts.crops || (() => true)),
     ...buildKeymap(list),
     history({ depth: 500, newGroupDelay: 400 }),
     columnResizing({ cellMinWidth: 16, defaultCellMinWidth: 40, View: OMTableView as any }),
@@ -315,6 +331,7 @@ export function createEditor(doc: PMNode, opts: EditorOptions): EditorHandle {
     linkClickPlugin(opts.openLink),
     pastePlugin(),
     smartTypingPlugin(),
+    emptyParagraphFormat(),
   ];
   const state = EditorState.create({ doc, plugins: plugins() });
   const view = new EditorView(opts.mount, {

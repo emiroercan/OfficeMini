@@ -4,6 +4,7 @@ import { NodeSelection } from "prosemirror-state";
 import { Node as PMNode } from "prosemirror-model";
 import { showMenu, MenuItem } from "../ui/widgets";
 import * as C from "./commands";
+import { canCrop, cropPicture, turnPicture } from "./pictures";
 import * as T from "./tables";
 import { AppActions, Shortcut, keyLabel } from "./keymap";
 import { schema } from "../schema";
@@ -21,6 +22,13 @@ export interface ContextActions extends AppActions {
   say(message: string): void;
   cellShading(): void;
   insertImageFromBytes(bytes: Uint8Array, ext: string): void;
+  isMarkdown(): boolean;
+  /** Width of the column and height of the row, in a dialog. */
+  cellSize(): void;
+  /** Size and description of the picture at `pos`. */
+  pictureDialog(pos: number): void;
+  replacePicture(pos: number): void;
+  savePicture(pos: number): void;
 }
 
 export async function pasteFromClipboard(view: EditorView, plain: boolean, insertImage?: (bytes: Uint8Array, ext: string) => void) {
@@ -102,6 +110,13 @@ export function showContextMenu(view: EditorView, event: MouseEvent, app: Contex
         const ratio = node.attrs.h / node.attrs.w;
         view.dispatch(view.state.tr.setNodeMarkup(pos, undefined, { ...node.attrs, w: Math.round(cw), h: Math.round(cw * ratio) }));
       } },
+      { label: "Size and description…", action: () => app.pictureDialog(pos) },
+      { sep: true },
+      { label: "Crop", key: "Double-click", disabled: app.isMarkdown() || !canCrop(node), action: () => cropPicture(view, pos) },
+      { label: "Turn", submenu: ([["Right by 90°", "right"], ["Left by 90°", "left"], ["Mirror left and right", "flipH"], ["Mirror top and bottom", "flipV"]] as const).map(([label, how]) => ({ label, action: () => { void turnPicture(view, pos, how).then((ok) => { if (!ok) app.say("This picture could not be turned"); view.focus(); }); } })) },
+      { label: "Replace image…", action: () => app.replacePicture(pos) },
+      { label: "Save image as…", action: () => app.savePicture(pos) },
+      { sep: true },
       ...floatItems(view, node, pos),
       { sep: true },
       { label: "Delete image", key: "Del", action: () => view.dispatch(view.state.tr.deleteSelection()) },
@@ -210,9 +225,18 @@ export function tableMenu(view: EditorView, app: ContextActions): MenuItem[] {
     { label: "Delete column", action: () => run(T.deleteColumn) },
     { label: "Delete table", action: () => run(T.deleteTable) },
     { sep: true },
+    { label: "Move row up", key: "Alt+Shift+↑", disabled: !T.moveRow(-1)(view.state), action: () => run(T.moveRow(-1)) },
+    { label: "Move row down", key: "Alt+Shift+↓", disabled: !T.moveRow(1)(view.state), action: () => run(T.moveRow(1)) },
+    { label: "Sort by this column", submenu: [
+      { label: "A → Z", disabled: !T.sortRows(false)(view.state), action: () => run(T.sortRows(false)) },
+      { label: "Z → A", disabled: !T.sortRows(true)(view.state), action: () => run(T.sortRows(true)) },
+    ] },
+    { sep: true },
     { label: "Merge cells", action: () => run(T.mergeCells) },
     { label: "Split cell", action: () => run(T.splitCell) },
     { sep: true },
+    { label: "Column width and row height…", action: () => app.cellSize() },
+    { label: "Make columns equally wide", action: () => run(T.distributeColumns) },
     { label: "Cell shading…", action: () => app.cellShading() },
     { label: "Vertical alignment", submenu: [
       { label: "Top", action: () => run(T.setCellVAlign("top")) },
@@ -220,8 +244,10 @@ export function tableMenu(view: EditorView, app: ContextActions): MenuItem[] {
       { label: "Bottom", action: () => run(T.setCellVAlign("bottom")) },
     ] },
     { label: "Borders", submenu: [
-      { label: "All borders", action: () => run(T.setTableBorders(true)) },
-      { label: "No borders", action: () => run(T.setTableBorders(false)) },
+      ...([["All lines", "all"], ["Around the outside", "outside"], ["Inside only", "inside"], ["Top", "top"], ["Bottom", "bottom"], ["Left", "left"], ["Right", "right"], ["None", "none"]] as const).map(([label, which]) => ({ label, action: () => run(T.setCellBorders(which)) })),
+      { sep: true },
+      { label: "Whole table: all lines", action: () => run(T.setTableBorders(true)) },
+      { label: "Whole table: none", action: () => run(T.setTableBorders(false)) },
     ] },
     { label: "Table alignment", submenu: [
       { label: "Left", action: () => run(T.setTableAlign("left")) },

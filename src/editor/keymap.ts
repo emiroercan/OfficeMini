@@ -4,7 +4,8 @@ import { keymap } from "prosemirror-keymap";
 import { Command, EditorState, Transaction } from "prosemirror-state";
 import { undo, redo } from "prosemirror-history";
 import { baseKeymap, selectAll, chainCommands, deleteSelection, joinBackward, selectNodeBackward, joinForward, selectNodeForward, exitCode } from "prosemirror-commands";
-import { goToNextCell, addRowAfter, deleteTable, CellSelection } from "prosemirror-tables";
+import { goToNextCell, deleteTable, CellSelection } from "prosemirror-tables";
+import { addRowAfter, moveRow } from "./tables";
 import { EditorView } from "prosemirror-view";
 import * as C from "./commands";
 import { schema } from "../schema";
@@ -119,6 +120,8 @@ export function shortcuts(actions: AppActions): Shortcut[] {
     { id: "bold", keys: ["Mod-b"], label: "Bold", group: "Format", command: C.toggleBold },
     { id: "italic", keys: ["Mod-i"], label: "Italic", group: "Format", command: C.toggleItalic },
     { id: "underline", keys: ["Mod-u"], label: "Underline", group: "Format", command: C.toggleUnderline },
+    { id: "rowup", keys: ["Alt-Shift-ArrowUp"], label: "Move table row up", group: "Insert", command: moveRow(-1) },
+    { id: "rowdown", keys: ["Alt-Shift-ArrowDown"], label: "Move table row down", group: "Insert", command: moveRow(1) },
     { id: "strike", keys: ["Mod-Shift-x", "Alt-Shift-5"], label: "Strikethrough", group: "Format", command: C.toggleStrike },
     { id: "sub", keys: ["Mod-="], label: "Subscript", group: "Format", command: C.toggleSubscript },
     { id: "sup", keys: ["Mod-Shift-="], label: "Superscript", group: "Format", command: C.toggleSuperscript },

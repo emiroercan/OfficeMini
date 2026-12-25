@@ -266,6 +266,14 @@ function moveTo(view: EditorView, pos: number, el: HTMLElement, x: number, y: nu
   view.dispatch(tr.setSelection(NodeSelection.create(tr.doc, at)));
 }
 
+/** Move a floating object a little. */
+export function nudge(view: EditorView, pos: number, dx: number, dy: number): boolean {
+  const el = view.nodeDOM(pos) as HTMLElement | null; if (!el) return false;
+  const o = (view.dom as HTMLElement).getBoundingClientRect(), r = el.getBoundingClientRect();
+  moveTo(view, pos, el, (r.left - o.left) / zoom + dx, (r.top - o.top) / zoom + dy, geomNow());
+  return true;
+}
+
 let geomNow: () => PageGeom | null = () => null;
 export function setFloatGeometry(fn: typeof geomNow) { geomNow = fn; }
 

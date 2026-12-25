@@ -25,7 +25,7 @@ export class ImageView implements NodeView {
     this.dom.appendChild(this.clip);
     // One that floats is moved to where it is dropped; one in the text is dragged as text is.
     this.dom.addEventListener("mousedown", (e) => { if (this.floats() && e.button === 0 && !(e.target as HTMLElement).classList.contains("handle")) startMove(this.view, this.getPos, this.dom, e); });
-    for (const c of ["nw", "ne", "sw", "se"]) {
+    for (const c of ["nw", "ne", "sw", "se", "n", "e", "s", "w"]) {
       const h = document.createElement("span");
       h.className = "handle " + c;
       h.addEventListener("mousedown", (e) => this.startDrag(e, c));
@@ -116,11 +116,12 @@ export class ImageView implements NodeView {
       if (!this.dragging) return;
       const dx = (ev.clientX - this.dragging.startX) / zoom;
       const dy = (ev.clientY - this.dragging.startY) / zoom;
-      const sx = this.dragging.corner.includes("e") ? 1 : -1;
-      const sy = this.dragging.corner.includes("s") ? 1 : -1;
+      const side = this.dragging.corner, sx = side.includes("e") ? 1 : side.includes("w") ? -1 : 0;
+      const sy = side.includes("s") ? 1 : side.includes("n") ? -1 : 0;
       let w = Math.max(8, this.dragging.w + dx * sx);
       let h = Math.max(8, this.dragging.h + dy * sy);
-      if (!ev.shiftKey) {
+      // By a corner it keeps its proportions, by a side it is stretched.
+      if (!ev.shiftKey && side.length === 2) {
         // keep aspect ratio, driven by the larger relative change
         const ratio = this.dragging.w / this.dragging.h;
         if (Math.abs(dx) > Math.abs(dy)) h = w / ratio; else w = h * ratio;

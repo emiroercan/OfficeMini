@@ -17,6 +17,7 @@ import { setDarkMode } from "./docx/props";
 import { AppActions, Shortcut, keyLabel } from "./editor/keymap";
 import * as C from "./editor/commands";
 import * as T from "./editor/tables";
+import { replacePicture, setAlt } from "./editor/pictures";
 import { getFind, setFindQuery, closeFind, findStep, replaceCurrent, replaceAll, FindOptions, DEFAULT_FIND_OPTIONS, textareaFind, textareaReplace, textareaInsert } from "./editor/find";
 import { setZoomFactor, setHeaderFooters, setViewMode, paginationKey, pageAt, pageStartPos, relayout, resetHeaderFooterCache, setDefaultTabStop } from "./editor/pagination";
 import { showContextMenu, tableMenu, pasteFromClipboard, ContextActions } from "./editor/contextmenu";
@@ -24,7 +25,7 @@ import { buildToolbar, ToolbarHandle, colorPopup } from "./ui/toolbar";
 import { buildStatusbar, StatusHandle } from "./ui/statusbar";
 import { el, showMenu, MenuItem, tooltip, closeAllPopups, icon } from "./ui/widgets";
 import { installNativeMenu, refreshNativeMenu, MenuSpec } from "./native-menu";
-import { showDialog, linkDialog, tableDialog, pageSetupDialog, paragraphDialog, goToPageDialog, shortcutsDialog, aboutDialog, closeDialog, mathDialog, readingColorsDialog, promptDialog } from "./ui/dialogs";
+import { showDialog, linkDialog, tableDialog, pictureDialog, cellSizeDialog, pageSetupDialog, paragraphDialog, goToPageDialog, shortcutsDialog, aboutDialog, closeDialog, mathDialog, readingColorsDialog, promptDialog } from "./ui/dialogs";
 import { imageSize } from "./docx/images";
 import { twipsToPx } from "./docx/units";
 import { setPrintPageSize, printDocument } from "./print";
@@ -861,6 +862,36 @@ async function insertImageBytes(bytes: Uint8Array, ext: string, name = "Picture"
   view().focus();
 }
 
+/** The picture at `pos`, unless the document changed while a dialog was open. */
+const pictureAt = (pos: number) => { const n = view().state.doc.nodeAt(pos); return n?.type === schema.nodes.image ? n : null; };
+async function sizePicture(pos: number) {
+  const n = pictureAt(pos); if (!n) return;
+  const r = await pictureDialog({ w: n.attrs.w, h: n.attrs.h, alt: n.attrs.alt || "" });
+  if (r && pictureAt(pos) === n) setAlt(view(), pos, r.alt, { w: Math.round(r.w * 100) / 100, h: Math.round(r.h * 100) / 100 });
+  view().focus();
+}
+async function replaceImage(pos: number) {
+  const n = pictureAt(pos), paths = await F.openDialog([{ name: "Images", extensions: ["png", "jpg", "jpeg", "gif", "bmp", "webp", "svg"] }]);
+  if (!n || !paths || !paths[0]) return;
+  const bytes = await F.readFile(paths[0]), ext = (F.extname(paths[0]) || "png").toLowerCase().replace("jpg", "jpeg"), src = URL.createObjectURL(new Blob([bytes as BlobPart], { type: ext === "svg" ? "image/svg+xml" : "image/" + ext }));
+  const size = await imageSize(src).catch(() => null);
+  if (!size || !size.w || !size.h) { app.status?.flash("This picture cannot be shown"); return; }
+  if (pictureAt(pos) === n) replacePicture(view(), pos, { src, bytes, ext, ...size, name: F.basename(paths[0]) });
+  view().focus();
+}
+async function saveImage(pos: number) {
+  const n = pictureAt(pos), m = n && mediaBytes(n.attrs);
+  if (!n || !m) { app.status?.flash("The file of this picture is not here"); return; }
+  const ext = m.ext === "jpeg" ? "jpg" : m.ext, name = String(n.attrs.name || "picture").replace(/\.[a-z]{3,4}$/i, "").replace(/[\\/:*?"<>|]/g, " ").trim() || "picture";
+  const to = await F.saveDialog(name + "." + ext, [{ name: "Picture", extensions: [ext] }], "Save image");
+  if (to) { await F.writeFile(to, m.bytes); app.status?.flash("Saved " + F.basename(to)); }
+}
+async function cellSize() {
+  const now = T.cellSize(view().state); if (!now) return;
+  const r = await cellSizeDialog(now);
+  if (r) run(T.setCellSize(r.w ?? null, r.h)); else view().focus();
+}
+
 async function insertTableDialog() {
   const r = await tableDialog();
   if (!r) return;
@@ -1247,6 +1278,11 @@ const actions: ContextActions = {
   openLink: (href) => { openLink(href); },
   say: (message) => { app.status?.flash(message); },
   cellShading: () => cellShadingPopup(),
+  isMarkdown: () => app.kind === "md",
+  cellSize: () => { void cellSize(); },
+  pictureDialog: (pos) => { void sizePicture(pos); },
+  replacePicture: (pos) => { void replaceImage(pos); },
+  savePicture: (pos) => { void saveImage(pos); },
   insertImageFromBytes: (bytes, ext) => { insertImageBytes(bytes, ext); },
   toggleTheme: () => toggleTheme(),
   toggleSource: () => { toggleSourceView(); },
@@ -1586,6 +1622,7 @@ async function boot() {
   const blank = await loadBlank();
   app.loaded = blank;
   const handle = createEditor(blank.doc, {
+    crops: () => app.kind !== "md",
     mount: $("editor"),
     pagesEl: $("pages"),
     actions,

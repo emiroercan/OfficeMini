@@ -277,6 +277,7 @@ const image: NodeSpec = {
     crop: { default: null },  // {l, t, r, b}: parts of the picture that are cut off, 0…1
     turn: { default: null },  // {rot, flipH, flipV}
     inlined: { default: false },   // was floating in the file and was put in the line here
+    edited: { default: null },     // {crop, media, alt, size}: what was changed here about the picture of the file
   },
   parseDOM: [{
     tag: "img[src]",

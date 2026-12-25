@@ -92,6 +92,7 @@ const lineOf = (word) => js((word) => { const o = om.view().dom.getBoundingClien
 const mouse = (type, x, y, o = {}) => page.send("Input.dispatchMouseEvent", { type, x, y, button: "left", buttons: type === "mouseReleased" ? 0 : 1, clickCount: 1, ...o });
 async function drag(x, y, dx, dy) { await mouse("mouseMoved", x, y, { buttons: 0, button: "none" }); await mouse("mousePressed", x, y); for (let i = 1; i <= 4; i++) await mouse("mouseMoved", x + (dx * i) / 4, y + (dy * i) / 4); await mouse("mouseReleased", x + dx, y + dy); await sleep(60); await rest(); }
 const key = async (k, code) => { for (const type of ["rawKeyDown", "keyUp"]) await page.send("Input.dispatchKeyEvent", { type, key: k, code: "Key" + k.toUpperCase(), windowsVirtualKeyCode: code, modifiers: 2 }); await sleep(60); await rest(); };
+const press = async (k, code) => { for (const type of ["rawKeyDown", "keyUp"]) await page.send("Input.dispatchKeyEvent", { type, key: k, code: k, windowsVirtualKeyCode: code }); await sleep(20); };
 /** Middle of the n-th object in the window, or a point from its corner. */
 const at = (n, dx, dy) => js((n, dx, dy) => { const r = om.view().dom.querySelectorAll(".om-anchor")[n].getBoundingClientRect(); return [r.left + (dx ?? r.width / 2), r.top + (dy ?? r.height / 2)]; }, n, dx, dy);
 const selected = () => js(() => { const s = om.view().state.selection; return s.node ? { type: s.node.type.name, ...s.node.attrs.wrap } : null; });
@@ -139,6 +140,24 @@ await test("a picture is dragged, undone, and kept by saving", async () => {
   equal(await places(), before, "after undo");
   await open("saved");
   equal(await places(), after, "after opening again");
+});
+await test("a floating picture is cropped with the mouse, turned, moved with the arrow keys, and saved so", async () => {
+  await open("objects");
+  const [x, y] = await at(0), [before] = await places();
+  const picture = () => js(() => { let a; om.view().state.doc.descendants((n) => { if (!a && n.type.name === "image") a = n.attrs; }); return { w: a.w, h: a.h, crop: a.crop }; });
+  for (const clickCount of [1, 2]) { await mouse("mousePressed", x, y, { clickCount }); await mouse("mouseReleased", x, y, { clickCount }); }
+  await until(() => js(() => !!document.querySelector(".om-crop")), "the frame");
+  const grip = (side) => js((s) => { const r = document.querySelector(".om-crop-handle." + s).getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; }, side);
+  await drag(...(await grip("w")), 30, 0); await drag(...(await grip("se")), -15, -22);
+  await press("Enter", 13); await rest();
+  let now = await picture(); near(now.w, 105, "width"); near(now.h, 88, "height"); near(now.crop.l * 100, 20, "left"); near(now.crop.r * 100, 10, "right"); near(now.crop.b * 100, 20, "bottom");
+  for (const [k, c] of [["ArrowRight", 39], ["ArrowDown", 40]]) await press(k, c); await rest();
+  let [at1] = await places(); near(at1[0] - before[0], 1, "moved with the key", 0.6); near(at1[1] - before[1], 1, "moved down with the key", 0.6);
+  await js(async () => { const P = await import("/src/editor/pictures.ts"), v = om.view(); await P.turnPicture(v, v.state.selection.from, "right"); }); await rest();
+  now = await picture(); near(now.w, 88, "turned width"); near(now.h, 105, "turned height"); near(now.crop.t * 100, 20, "turned crop"); near(now.crop.l * 100, 20, "turned crop, bottom to left");
+  files.set("cropped", Buffer.from(await js(() => { let s = ""; for (const c of om.writeDocx(om.app.loaded, om.view().state.doc)) s += String.fromCharCode(c); return btoa(s); }), "base64"));
+  const shown = await places(); await open("cropped"); equal(await places(), shown, "after opening again");
+  const again = await picture(); near(again.crop.t * 100, 20, "crop kept"); near(again.w, 88, "size kept");
 });
 await test("a text box is moved by its edge, resized, and typed in", async () => {
   await open("objects");

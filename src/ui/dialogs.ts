@@ -24,6 +24,33 @@ export function linkDialog(href: string, text: string, fixedText: boolean): Prom
   });
 }
 
+const cmOf = (px: number) => (px / 96 * 2.54).toFixed(2), pxOf = (s: string) => { const v = parseFloat(s.replace(",", ".")); return isNaN(v) || v <= 0 ? null : (v / 2.54) * 96; };
+/** Size of a picture on the page in cm, and the words that stand for it. */
+export function pictureDialog(p: { w: number; h: number; alt: string }): Promise<{ w: number; h: number; alt: string } | null> {
+  return new Promise((resolve) => {
+    const num = (v: number) => el("input", { type: "number", step: "0.1", min: "0.1", value: cmOf(v), style: { width: "90px" } }), w = num(p.w), h = num(p.h), keep = el("input", { type: "checkbox", checked: "checked" }), alt = el("textarea", { rows: "3", style: { width: "100%" }, placeholder: "What the picture shows, for people who cannot see it" });
+    alt.value = p.alt; const ratio = p.w / p.h, shown = [w.value, h.value];
+    w.addEventListener("input", () => { const v = pxOf(w.value); if (keep.checked && v) h.value = cmOf(v / ratio); }); h.addEventListener("input", () => { const v = pxOf(h.value); if (keep.checked && v) w.value = cmOf(v * ratio); });
+    let done = false;
+    showDialog("Size and description", el("div", null, el("div", { class: "grid2" }, el("div", null, el("label", null, "Width (cm)"), w), el("div", null, el("label", null, "Height (cm)"), h)),
+      el("label", { style: { display: "flex", gap: "6px", alignItems: "center", margin: "8px 0" } }, keep, "Keep the proportions"), el("label", null, "Description"), alt), [
+      { label: "Cancel" },
+      { label: "OK", primary: true, action: () => { const a = w.value === shown[0] ? p.w : pxOf(w.value), b = h.value === shown[1] ? p.h : pxOf(h.value); if (!a || !b) return false; done = true; resolve({ w: Math.max(8, a), h: Math.max(8, b), alt: alt.value.trim() }); } },
+    ], { onClose: () => { if (!done) resolve(null); } });
+  });
+}
+/** Width of a column and height of a row in cm; an empty height leaves it to the text. Undefined: as it was. */
+export function cellSizeDialog(p: { w: number; h: number | null }): Promise<{ w?: number; h?: number | null } | null> {
+  return new Promise((resolve) => {
+    const w = el("input", { type: "number", step: "0.1", min: "0.3", value: cmOf(p.w), style: { width: "90px" } }), h = el("input", { type: "number", step: "0.1", min: "0", value: p.h ? cmOf(p.h) : "", placeholder: "Auto", style: { width: "90px" } }), was = [w.value, h.value];
+    let done = false;
+    showDialog("Column width and row height", el("div", null, el("div", { class: "grid2" }, el("div", null, el("label", null, "Column width (cm)"), w), el("div", null, el("label", null, "Row height, at least (cm)"), h))), [
+      { label: "Cancel" },
+      { label: "OK", primary: true, action: () => { const a = pxOf(w.value); if (!a) return false; done = true; resolve({ ...(w.value !== was[0] ? { w: a } : {}), ...(h.value !== was[1] ? { h: pxOf(h.value) } : {}) }); } },
+    ], { onClose: () => { if (!done) resolve(null); } });
+  });
+}
+
 export function tableDialog(): Promise<{ rows: number; cols: number } | null> {
   return new Promise((resolve) => {
     const rows = el("input", { type: "number", value: "3", min: "1", max: "200", style: { width: "80px" } });

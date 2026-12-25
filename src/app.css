@@ -105,6 +105,7 @@ div[data-tauri-decorum-tb] { pointer-events: none !important; background: transp
 .decorum-tb-btn { pointer-events: auto !important; color: var(--ui-fg) !important; font-size: 11px !important; opacity: 1 !important; }
 .decorum-tb-btn:hover { background-color: var(--ui-hover) !important; }
 .menu-title:hover, .menu-title.open { background: var(--ui-hover); }
+.menu-popup:focus, .popup:focus { outline: none; }
 .menu-popup {
   position: fixed; z-index: 1000; min-width: 220px; background: var(--ui-popup); border: 1px solid var(--ui-divider);
   border-radius: 8px; box-shadow: var(--ui-shadow); padding: 6px; font-size: 13px; color: var(--ui-fg);
@@ -338,6 +339,24 @@ div[data-tauri-decorum-tb] { pointer-events: none !important; background: transp
 .handle.sw { left: -5px; bottom: -5px; cursor: nesw-resize; }
 .handle.ne { right: -5px; top: -5px; cursor: nesw-resize; }
 .handle.nw { left: -5px; top: -5px; cursor: nwse-resize; }
+.handle.n { left: calc(50% - 5px); top: -5px; cursor: ns-resize; }
+.handle.s { left: calc(50% - 5px); bottom: -5px; cursor: ns-resize; }
+.handle.e { right: -5px; top: calc(50% - 5px); cursor: ew-resize; }
+.handle.w { left: -5px; top: calc(50% - 5px); cursor: ew-resize; }
+/* cutting the edges off a picture: all of it, pale, and a frame round what stays */
+.om-img-wrap.cropping { outline: none !important; z-index: 20; }
+.om-img-wrap.cropping > .handle { display: none !important; }
+.om-img-wrap.cropping > .om-img-clip { visibility: hidden; }
+.om-crop { position: absolute; display: block; z-index: 20; cursor: default; background: #fff; box-shadow: 0 0 0 1px rgba(0,0,0,.18), 0 4px 18px rgba(0,0,0,.25); }
+.om-crop > img { display: block; width: 100%; height: 100%; max-width: none; opacity: .35; }
+.om-crop-frame { position: absolute; display: block; outline: 1px solid var(--ui-accent); cursor: move; }
+.om-crop-view { position: absolute; inset: 0; overflow: hidden; display: block; }
+.om-crop-view > img { position: absolute; max-width: none; }
+.om-crop-handle { position: absolute; width: 11px; height: 11px; background: #fff; border: 2px solid var(--ui-accent); box-sizing: border-box; z-index: 2; }
+.om-crop-handle.nw { left: -6px; top: -6px; cursor: nwse-resize; } .om-crop-handle.se { right: -6px; bottom: -6px; cursor: nwse-resize; }
+.om-crop-handle.ne { right: -6px; top: -6px; cursor: nesw-resize; } .om-crop-handle.sw { left: -6px; bottom: -6px; cursor: nesw-resize; }
+.om-crop-handle.n { left: calc(50% - 6px); top: -6px; cursor: ns-resize; } .om-crop-handle.s { left: calc(50% - 6px); bottom: -6px; cursor: ns-resize; }
+.om-crop-handle.w { left: -6px; top: calc(50% - 6px); cursor: ew-resize; } .om-crop-handle.e { right: -6px; top: calc(50% - 6px); cursor: ew-resize; }
 
 /* Dark mode: transparent images get a light plate so dark strokes and logos stay visible; opaque photos are left alone. */
 html[data-theme="dark"] .om-img-wrap.om-img-alpha img { background: rgba(255,255,255,.92); box-shadow: 0 0 0 3px rgba(255,255,255,.92); border-radius: 2px; }
