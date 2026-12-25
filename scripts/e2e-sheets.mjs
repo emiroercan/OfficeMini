@@ -107,6 +107,16 @@ try {
     eq(await get("A1", "A2", "A3", "A4"), ["=TOPLA(1.5;2)", "+90 555 010 20 30", "=A1*2", 5]);
     eq(await vals("A1", "A3"), [3.5, 7]);
   });
+  // The pointer over the corner of the selection while selecting, on a sheet with merged cells, was an endless loop.
+  await check("selecting across the fill handle on a sheet with merged cells", async (eq) => {
+    await fresh({ Sheet1: [[1, 2, 3], [4, 5, 6], ["merged"]] });
+    await js(() => { om.sheet().merges = [{ r1: 2, c1: 0, r2: 2, c2: 1 }]; om.grid().invalidate(); });
+    const sel = () => js(() => { const { r1, c1, r2, c2 } = om.grid().selection.ranges[0]; return [r1, c1, r2, c2]; });
+    await select("A1");
+    await mouse("mousePressed", ...(await at("A1"))); await mouse("mouseMoved", ...(await at("A1", 0.98, 0.9))); eq(await sel(), [0, 0, 0, 0], "on the handle");
+    await mouse("mouseMoved", ...(await at("B2"))); await mouse("mouseMoved", ...(await at("B2", 0.98, 0.9))); eq(await sel(), [0, 0, 1, 1], "on the next one");
+    await mouse("mouseMoved", ...(await at("A3"))); await mouse("mouseReleased", ...(await at("A3"))); eq(await sel(), [0, 0, 2, 1], "with the merged cell");
+  });
   await check("F2 and Enter leave a cell as it was", async (eq) => {
     await fresh({ Sheet1: [["0555"], ["+A1 note"], ["1/2"], ["1234567890123"]] });
     for (let i = 0; i < 4; i++) { await press("F2"); await press("Enter"); }

@@ -12,7 +12,7 @@ export type Hit =
   | { type: "corner" }
   | { type: "colResize"; c: number }
   | { type: "rowResize"; r: number }
-  | { type: "fillHandle" }
+  | { type: "fillHandle"; r: number; c: number }
   | { type: "filterBtn"; c: number; r: number }
   | { type: "outside" };
 
@@ -372,7 +372,7 @@ export class Grid {
     const sel = this.selection.ranges[0];
     const rr = this.rangeRect(sel);
     const hx = rr.x + rr.w, hy = rr.y + rr.h;
-    if (Math.abs(px - hx) <= FILL_HANDLE && Math.abs(py - hy) <= FILL_HANDLE) return { type: "fillHandle" };
+    if (Math.abs(px - hx) <= FILL_HANDLE && Math.abs(py - hy) <= FILL_HANDLE) return { type: "fillHandle", r, c };
     void fr; void fc;
     return { type: "cell", r, c };
   }
@@ -437,8 +437,10 @@ export class Grid {
       changed = false;
       for (const m of s.merges) {
         if (m.r2 < out.r1 || m.r1 > out.r2 || m.c2 < out.c1 || m.c1 > out.c2) continue;
-        const n = { r1: Math.min(out.r1, m.r1), c1: Math.min(out.c1, m.c1), r2: Math.max(out.r2, m.r2), c2: Math.max(out.c2, m.c2) };
-        if (n.r1 !== out.r1 || n.c1 !== out.c1 || n.r2 !== out.r2 || n.c2 !== out.c2) { out = n; changed = true; }
+        // Only a merge that sticks out counts. (Asked with !== this never ended for a range that is not a number.)
+        if (!(m.r1 < out.r1 || m.c1 < out.c1 || m.r2 > out.r2 || m.c2 > out.c2)) continue;
+        out = { r1: Math.min(out.r1, m.r1), c1: Math.min(out.c1, m.c1), r2: Math.max(out.r2, m.r2), c2: Math.max(out.c2, m.c2) };
+        changed = true;
       }
     }
     return out;
