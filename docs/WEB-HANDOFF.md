@@ -1,6 +1,6 @@
 # OfficeMini Web — handoff
 
-State as of 2026-09-10, on top of v0.3.3. A working prototype of a browser build lives in this
+State as of 2026-12-25, on top of v0.4.3. A working prototype of a browser build lives in this
 repo behind a build flag, and a Chrome extension built from the same bundle lives beside it. It
 is **not** wired into the desktop app in any way, and the desktop build is byte-for-byte
 unaffected. This document is what you need to take it further, either here or in a repo of its

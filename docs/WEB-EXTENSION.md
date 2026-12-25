@@ -1,6 +1,6 @@
 # OfficeMini for Chrome — the extension
 
-State as of 2026-09-11, on top of v0.3.4. This is success criterion 4 of `docs/WEB-GOALS.md`:
+State as of 2026-12-25, on top of v0.4.3. This is success criterion 4 of `docs/WEB-GOALS.md`:
 the part of the browser build that the desktop app cannot do.
 
 ## What it does
@@ -105,6 +105,30 @@ without it fall back to the plain `File`, which opens read-only as a `/net/` pat
 
 Preventing the browser's default matters as much as the feature: without it, dropping a file on
 the editor navigates the tab to that file and throws the open document away.
+
+### Pictures and the clipboard
+
+0.4.3 added pictures, drop-down lists, conditional formats and notes to Sheets, and table and
+picture tools to Words. All of it lives in the shared `src/`, so the extension gets it from the
+same bundle with nothing to wire up. Two of those paths touch the browser, and only one needed
+anything:
+
+- **Picture…**, **Replace image…** and **Save image as…** go through `F.openDialog`,
+  `F.saveDialog` and `F.writeFile`, which the web backend already implements — the same pickers
+  the rest of the editor uses. Saving a picture writes through a handle the picker returns, so it
+  lands where the user chose.
+- **Copying a picture** calls `navigator.clipboard.write()`. In Chromium the write deliberately
+  starts *after* the PNG is encoded, outside the key press that began it ("one that begins inside
+  the copy event never ends" — `src/sheets/pictures.ts`). A page can only write outside a user
+  gesture if it has permission, so the manifest declares **`clipboardWrite`**. Chrome shows no
+  warning for it.
+
+`clipboardRead` is deliberately *not* declared. `Ctrl+V` arrives as a native `paste` event
+carrying its own `clipboardData`, which needs no permission, so pasting a picture works. Only the
+menu's **Paste** falls back to `navigator.clipboard.read()`, and without the permission it drops
+to the editor's own clipboard instead. Declaring `clipboardRead` would fix that one path at the
+cost of a *"Read data you copy and paste"* warning on every install — not worth it unless someone
+asks.
 
 ### `/net/` paths
 
