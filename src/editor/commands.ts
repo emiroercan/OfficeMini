@@ -3,7 +3,8 @@
 import { Command, EditorState, TextSelection, NodeSelection, Transaction } from "prosemirror-state";
 import { Node as PMNode, Mark, Fragment } from "prosemirror-model";
 import { schema, effectiveRunProps, paragraphStyle } from "../schema";
-import { RunProps, ParaProps, merge } from "../docx/props";
+import { RunProps, ParaProps, merge, sideOf } from "../docx/props";
+import { floatAt, floatTr, isFloating } from "./floats";
 import { ctx } from "../docx/styles";
 import { CellSelection } from "prosemirror-tables";
 
@@ -200,7 +201,21 @@ export function setParaProps(patch: Partial<ParaProps> | ((node: PMNode) => Part
   };
 }
 
-export function setAlign(jc: "left" | "center" | "right" | "both"): Command { return setParaProps({ jc }); }
+type Side = "left" | "center" | "right" | "both";
+/** Align the paragraphs, or a picture or box that floats: that goes to the left, middle or right of the text area. */
+export function setAlign(side: Side): Command {
+  return (state, dispatch) => {
+    const f = floatAt(state);
+    if (f && isFloating(f.node) && side !== "both") { const tr = floatTr(state, f.pos, { relH: "margin", alignH: side, offH: null }); if (tr) dispatch?.(tr); return !!tr; }
+    return setParaProps((node) => ({ jc: (side === "left" || side === "right") && paragraphStyle(node).pPr.bidi ? (side === "left" ? "right" : "left") : side }))(state, dispatch);
+  };
+}
+/** What setAlign() would find already done. */
+export function currentAlign(state: EditorState): Side | null {
+  const f = floatAt(state);
+  if (f && isFloating(f.node)) return f.node.attrs.wrap.alignH && f.node.attrs.wrap.relH !== "page" ? f.node.attrs.wrap.alignH : null;
+  return sideOf(selectionParaProps(state).eff);
+}
 
 export function setLineSpacing(mult: number): Command {
   return setParaProps({ spLine: Math.round(mult * 240), spLineRule: "auto" });

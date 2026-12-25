@@ -8,6 +8,7 @@ import { DocContext, setContext } from "./styles";
 import { parsePPr, parseRPr, parseTblPr, parseTrPr, parseTcPr, ParaProps, RunProps, CellProps } from "./props";
 import { emuToPx, cssLenToPx } from "./units";
 import { placeholderImage, emfToDataUrl } from "./images";
+import { bodyOf, cropOf, outline, readArt, readVml, shapePaint, ShapeStyle, turnOf } from "./shapes";
 
 export interface MediaEntry { part: string; url: string; ext: string; bytes: Uint8Array | null; deferred: boolean; }
 
@@ -402,7 +403,8 @@ class BodyParser {
     const inline = child(d, NS.wp, "inline");
     const anchor = child(d, NS.wp, "anchor");
     const box = inline || anchor;
-    if (!box) return { type: "opaque_inline", attrs: { xml: raw, text: "", kind: "shape", w: 40, h: 20 } };
+    const shape = (text: string, w: number, h: number, wrap: Json | null, art: Json | null) => ({ type: "opaque_inline", attrs: { xml: raw, text, kind: "shape", w: w || 40, h: h || 20, wrap, art } });
+    if (!box) return shape("", 40, 20, null, null);
     const extent = child(box, NS.wp, "extent");
     let w = emuToPx(parseInt(attr(extent, null, "cx") || "0", 10));
     let h = emuToPx(parseInt(attr(extent, null, "cy") || "0", 10));
@@ -424,77 +426,60 @@ class BodyParser {
       const svgId = svg ? attr(svg, NS.r, "embed") : null;
       let m = this.mediaFor(svgId) || this.mediaFor(rId);
       if (svgId && this.mediaFor(svgId)) rId = rId; // keep original rId for round-trip; url from svg
-      // Cropping is ignored for now (srcRect).
       const src = m ? (m.deferred ? placeholderImage(w || 100, h || 60, "Loading…") : m.url) : placeholderImage(w || 100, h || 60, "Missing image");
-      return { type: "image", attrs: { src, w: w || 100, h: h || 60, rId, raw, kind, name, alt, wrap, media: null, origW: w || 100, origH: h || 60, ext: m ? m.ext : null } };
+      const t = turnOf(child(child(pic, NS.pic, "spPr"), NS.a, "xfrm")), turn = t.rot || t.flipH || t.flipV ? t : null;
+      return { type: "image", attrs: { src, w: w || 100, h: h || 60, rId, raw, kind, name, alt, wrap, crop: cropOf(blipFill), turn, media: null, origW: w || 100, origH: h || 60, ext: m ? m.ext : null } };
     }
     if (uri.endsWith("/wordprocessingShape")) {
       const wsp = child(gd, NS.wps, "wsp");
       const txbx = child(wsp, NS.wps, "txbx");
       const content = txbx ? child(txbx, NS.w, "txbxContent") : null;
-      const style = this.shapeStyle(wsp);
+      const style = this.shapeStyle(wsp, w, h);
       if (content) {
         const blocks = this.parseBlocks(content, false, null, null);
         if (!blocks.length) blocks.push(this.emptyParagraph(false, null, null));
         return { type: "textbox", attrs: { raw, w: w || null, h: h || null, kind, style, wrap }, content: blocks };
       }
-      return { type: "opaque_inline", attrs: { xml: raw, text: "", kind: "shape", w: w || 40, h: h || 20 } };
+      return shape("", w, h, wrap, wsp ? this.art(wsp, w, h) : null);
     }
-    if (uri.endsWith("/wordprocessingGroup")) {
-      // Group: render as a placeholder box but expose text of contained text boxes.
+    if (uri.endsWith("/wordprocessingGroup") || uri.endsWith("/wordprocessingCanvas")) {
+      // Shown as it is, not edited; its text is there for the word count and for searching the source.
       const text = gd ? Array.from(gd.getElementsByTagNameNS(NS.w, "txbxContent")).map((t) => runText(t)).join(" ") : "";
-      return { type: "opaque_inline", attrs: { xml: raw, text: text ? "Group: " + text.slice(0, 80) : "Group shape", kind: "shape", w: w || 40, h: h || 20 } };
+      const root = gd ? children(gd).find((c) => c.localName === "wgp" || c.localName === "wpc") : null;
+      return shape(text ? "Group: " + text.slice(0, 80) : "Group shape", w, h, wrap, root ? this.art(root, w, h) : null);
     }
-    return { type: "opaque_inline", attrs: { xml: raw, text: name || "Drawing", kind: "shape", w: w || 40, h: h || 20 } };
+    return shape(name || "Drawing", w, h, wrap, null);
   }
 
-  private shapeStyle(wsp: Element | null): Json {
-    const s: Json = {};
-    if (!wsp) return s;
-    const spPr = child(wsp, NS.wps, "spPr");
-    const colorOf = (fillEl: Element | null): string | null => {
-      if (!fillEl) return null;
-      const srgb = child(fillEl, NS.a, "srgbClr");
-      if (srgb) return attr(srgb, null, "val");
-      const sc = child(fillEl, NS.a, "schemeClr");
-      if (sc) {
-        const lm = child(sc, NS.a, "lumMod"), lo = child(sc, NS.a, "lumOff");
-        return this.ctx.schemeColor(attr(sc, null, "val") || "accent1", lm ? parseInt(attr(lm, null, "val") || "100000", 10) : undefined, lo ? parseInt(attr(lo, null, "val") || "0", 10) : undefined);
-      }
-      const sys = child(fillEl, NS.a, "sysClr");
-      if (sys) return attr(sys, null, "lastClr");
-      return null;
-    };
-    const fillColor = colorOf(child(spPr, NS.a, "solidFill"));
-    if (fillColor) s.fill = fillColor;
-    const ln = child(spPr, NS.a, "ln");
-    if (ln && !child(ln, NS.a, "noFill")) {
-      const lc = colorOf(child(ln, NS.a, "solidFill"));
-      if (lc) { s.line = lc; s.lineW = emuToPx(parseInt(attr(ln, null, "w") || "9525", 10)); }
-    }
-    const style = child(wsp, NS.wps, "style");
-    if (!s.line && style && !ln) {
-      const lnRef = child(style, NS.a, "lnRef");
-      if (lnRef && attr(lnRef, null, "idx") !== "0") { s.line = colorOf(lnRef) || "000000"; s.lineW = 1; }
-    }
-    if (!s.fill && style && !child(spPr, NS.a, "noFill")) {
-      const fillRef = child(style, NS.a, "fillRef");
-      if (fillRef && attr(fillRef, null, "idx") !== "0") s.fill = colorOf(fillRef);
-    }
-    const bodyPr = child(wsp, NS.wps, "bodyPr");
-    if (bodyPr) {
-      const ins = (n: string, d: number) => { const v = attr(bodyPr, null, n); return v ? emuToPx(parseInt(v, 10)) * 0.75 : d; };
-      s.padL = ins("lIns", 7.2); s.padR = ins("rIns", 7.2); s.padT = ins("tIns", 3.6); s.padB = ins("bIns", 3.6);
-    }
-    return s;
+  private art(root: Element, w: number, h: number): Json | null {
+    return readArt(root, w, h, {
+      ctx: this.ctx,
+      picture: (rId) => { const m = this.mediaFor(rId); return { src: m ? m.url : placeholderImage(100, 60, "Missing image") }; },
+      blocks: (content) => this.parseBlocks(content, false, null, null),
+    }) as Json | null;
+  }
+
+  private shapeStyle(wsp: Element | null, w: number, h: number): Json {
+    const s: ShapeStyle & { path?: string } = {};
+    if (!wsp) return s as Json;
+    const spPr = child(wsp, NS.wps, "spPr"), p = shapePaint(wsp, spPr, this.ctx), o = outline(spPr, w || 100, h || 40);
+    if (p.fill && p.fill.alpha > 0) s.fill = p.fill.color;
+    if (p.line) { s.line = p.line.color; s.lineW = p.lineW; }
+    if (o.round) s.radius = o.round;
+    else if (!/^M0 0L[\d.]+ 0L[\d.]+ [\d.]+L0 [\d.]+Z$/.test(o.path)) s.path = o.path;
+    const rot = turnOf(child(spPr, NS.a, "xfrm")).rot;
+    if (rot) s.rot = rot;
+    return Object.assign(s, bodyOf(child(wsp, NS.wps, "bodyPr"))) as Json;
   }
 
   contentWidthPx = 600;
 
   private parseAnchorWrap(anchor: Element, w: number): Json {
     const wrap: Json = { type: "none", float: null, behind: attr(anchor, null, "behindDoc") === "1" };
-    const posH = child(anchor, NS.wp, "positionH");
-    const posV = child(anchor, NS.wp, "positionV");
+    // A place in per cent of the page stands beside the same in fixed units, for programs that do not know it.
+    const place = (n: string) => child(anchor, NS.wp, n) || children(anchor, NS.mc, "AlternateContent").map((c) => descendant(child(c, NS.mc, "Fallback"), NS.wp, n)).find((e) => !!e) || null;
+    const posH = place("positionH");
+    const posV = place("positionV");
     const relH = attr(posH, null, "relativeFrom") || "column";
     const relV = attr(posV, null, "relativeFrom") || "paragraph";
     const alignH = child(posH, NS.wp, "align")?.textContent || null;
@@ -536,16 +521,17 @@ class BodyParser {
     const get = (k: string) => { const m = new RegExp("(?:^|;)\\s*" + k + ":([^;]+)").exec(style); return m ? m[1].trim() : null; };
     const w = cssLenToPx(get("width")) || 0;
     const h = cssLenToPx(get("height")) || 0;
+    const wrap = get("position") === "absolute" ? this.vmlWrap(shape, get, w) : null, kind = wrap ? "anchor" : "inline";
     const imagedata = descendant(shape, NS.v, "imagedata");
     if (imagedata) {
       const rId = attr(imagedata, NS.r, "id") || attr(imagedata, NS.o, "relid");
       const m = this.mediaFor(rId);
       const src = m ? m.url : placeholderImage(w || 100, h || 60, "Missing image");
-      return { type: "image", attrs: { src, w: w || 100, h: h || 60, rId, raw, kind: get("position") === "absolute" ? "anchor" : "inline", name: attr(shape, null, "alt") || "", alt: "", wrap: null, media: null, origW: w || 100, origH: h || 60, ext: m ? m.ext : null } };
+      return { type: "image", attrs: { src, w: w || 100, h: h || 60, rId, raw, kind, name: attr(shape, null, "alt") || "", alt: "", wrap, media: null, origW: w || 100, origH: h || 60, ext: m ? m.ext : null } };
     }
     const boxes = descendants(p, NS.w, "txbxContent"), content = boxes[0];
     // Several boxes cannot be edited as one: show them as a shape.
-    if (boxes.length > 1) return { type: "opaque_inline", attrs: { xml: raw, text: "Group: " + boxes.map((b) => runText(b)).join(" ").slice(0, 80), kind: "shape", w: w || 40, h: h || 20 } };
+    if (boxes.length > 1) return { type: "opaque_inline", attrs: { xml: raw, text: "Group: " + boxes.map((b) => runText(b)).join(" ").slice(0, 80), kind: "shape", w: w || 40, h: h || 20, wrap } };
     if (content) {
       const blocks = this.parseBlocks(content, false, null, null);
       if (!blocks.length) blocks.push(this.emptyParagraph(false, null, null));
@@ -553,9 +539,27 @@ class BodyParser {
       const fill = attr(shape, null, "fillcolor");
       if (fill && !/^#?fff(fff)?$/i.test(fill)) st.fill = fill.replace("#", "");
       if (attr(shape, null, "stroked") !== "f") { st.line = (attr(shape, null, "strokecolor") || "#000000").replace("#", ""); st.lineW = 1; }
-      return { type: "textbox", attrs: { raw, w: w || null, h: h || null, kind: "anchor", style: st, wrap: null }, content: blocks };
+      if (/mso-fit-shape-to-text:\s*t/i.test(attr(descendant(shape, NS.v, "textbox"), null, "style") || "")) st.auto = true;
+      return { type: "textbox", attrs: { raw, w: w || null, h: h || null, kind, style: st, wrap }, content: blocks };
     }
-    return { type: "opaque_inline", attrs: { xml: raw, text: "", kind: "shape", w: w || 40, h: h || 20 } };
+    const art = readVml(shape, w, h);
+    return { type: "opaque_inline", attrs: { xml: raw, text: "", kind: "shape", w: art?.w || w || 40, h: art?.h || h || 20, wrap, art } };
+  }
+
+  /** Position of a floating VML shape, in the terms DrawingML uses. */
+  private vmlWrap(shape: Element, get: (k: string) => string | null, w: number): Json {
+    const H = get("mso-position-horizontal"), V = get("mso-position-vertical"), px = (k: string, d = 0) => cssLenToPx(get(k)) ?? d;
+    const rel = (v: string | null, d: string) => (!v || v === "text" ? d : v === "char" ? "character" : v.replace(/-margin-area$/, "Margin"));
+    const kind = attr(descendant(shape, NS.w10, "wrap") || descendant(shape.parentElement, NS.w10, "wrap"), null, "type") || "none";
+    const wrap: Json = {
+      type: kind, float: null, behind: /^-/.test(get("z-index") || ""),
+      relH: rel(get("mso-position-horizontal-relative"), "column"), relV: rel(get("mso-position-vertical-relative"), "paragraph"),
+      alignH: H && H !== "absolute" ? H : null, alignV: V && V !== "absolute" ? V : null,
+      offH: px("margin-left") + px("left"), offV: px("margin-top") + px("top"),
+      distL: px("mso-wrap-distance-left", 12), distR: px("mso-wrap-distance-right", 12), distT: px("mso-wrap-distance-top"), distB: px("mso-wrap-distance-bottom"),
+    };
+    wrap.float = kind === "none" ? null : wrap.alignH === "right" || (!wrap.alignH && wrap.offH + w / 2 > this.contentWidthPx / 2) ? "right" : "left";
+    return wrap;
   }
 
   parseObject(o: Element): Json | null {
@@ -702,13 +706,13 @@ export function parseSectPr(sp: Element | null, ser: (e: Element) => string): Se
   return s;
 }
 
-function loadMedia(pkg: Package, sourcePart: string, rels: Map<string, Relationship>, media: Map<string, MediaEntry>, warnings: string[]) {
+function loadMedia(pkg: Package, sourcePart: string, rels: Map<string, Relationship>, media: Map<string, MediaEntry>, warnings: string[], later = true) {
   for (const rel of rels.values()) {
     if (rel.type !== REL_TYPES.image) continue;
     if (rel.mode === "External") continue;
     const part = resolveTarget(sourcePart, rel.target);
     const ext = (part.split(".").pop() || "").toLowerCase();
-    if (pkg.isDeferred(part)) {
+    if (later && pkg.isDeferred(part)) {
       media.set(rel.id, { part, url: placeholderImage(200, 120, "Loading…"), ext, bytes: null, deferred: true });
       continue;
     }
@@ -802,7 +806,7 @@ export function loadDocx(bytes: Uint8Array): LoadedDoc {
     try {
       const hfRels = parseRels(pkg.text(part.split("/").slice(0, -1).join("/") + "/_rels/" + part.split("/").pop() + ".rels"));
       const hfMedia = new Map<string, MediaEntry>();
-      loadMedia(pkg, part, hfRels, hfMedia, warnings);
+      loadMedia(pkg, part, hfRels, hfMedia, warnings, false);   // on every page: there is nothing to gain by waiting
       const hx = parseXml(text);
       const p = new BodyParser(ctx, hfRels, hfMedia, rootNamespaceDecls(hx.documentElement), origEls);
       const hb = p.parseBlocks(hx.documentElement, false, null, null);

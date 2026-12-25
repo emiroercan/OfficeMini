@@ -1,11 +1,13 @@
 // Right-click menu: context aware (text, link, image, table cell).
 import { EditorView } from "prosemirror-view";
 import { NodeSelection } from "prosemirror-state";
+import { Node as PMNode } from "prosemirror-model";
 import { showMenu, MenuItem } from "../ui/widgets";
 import * as C from "./commands";
 import * as T from "./tables";
 import { AppActions, Shortcut, keyLabel } from "./keymap";
 import { schema } from "../schema";
+import { canFloat, floatAt, objectAt, setFloat } from "./floats";
 import { editMath, mathIsBroken, setMathLines } from "./math";
 import { isPlainHtml, pasteMarkdown } from "./mdtyping";
 import { undo, redo } from "prosemirror-history";
@@ -52,8 +54,29 @@ export async function pasteFromClipboard(view: EditorView, plain: boolean, inser
   }
 }
 
+/** How text goes round a picture, box or drawing, and where that stands. */
+function floatItems(view: EditorView, node: PMNode, pos: number): MenuItem[] {
+  if (!canFloat(node)) return [];
+  const wrap = node.attrs.kind === "anchor" || node.type === schema.nodes.opaque_inline ? node.attrs.wrap : null, type = !wrap ? "inline" : wrap.type === "none" ? (wrap.behind ? "behind" : "front") : wrap.type === "topAndBottom" ? "topAndBottom" : "square";
+  const to = (label: string, is: string, patch: Record<string, unknown> | null) => ({ label, checked: type === is, action: () => { setFloat(view, pos, patch); view.focus(); } });
+  const side = (label: string, alignH: string) => ({ label, checked: wrap?.alignH === alignH, disabled: !wrap, action: () => { setFloat(view, pos, { relH: "margin", alignH, offH: null }); view.focus(); } });
+  return [
+    { label: "Text wrapping", submenu: [
+      to("In line with text", "inline", null),
+      to("Text around it", "square", { type: "square", behind: false }),
+      to("Text above and below", "topAndBottom", { type: "topAndBottom", behind: false }),
+      to("Behind the text", "behind", { type: "none", behind: true }),
+      to("In front of the text", "front", { type: "none", behind: false }),
+    ] },
+    { label: "Position", submenu: [side("Left", "left"), side("Center", "center"), side("Right", "right")] },
+  ];
+}
+
 export function showContextMenu(view: EditorView, event: MouseEvent, app: ContextActions, shortcuts: Shortcut[]): boolean {
   event.preventDefault();
+  // The menu is about what was clicked.
+  const hit = (objectAt(view, event) as any)?.pmViewDesc;
+  if (hit?.node && NodeSelection.isSelectable(hit.node)) view.dispatch(view.state.tr.setSelection(NodeSelection.create(view.state.doc, hit.posBefore)));
   const state = view.state;
   const key = (id: string) => { const s = shortcuts.find((x) => x.id === id); return s ? keyLabel(s.keys[0]) : undefined; };
   const run = (cmd: (s: any, d: any, v: any) => boolean) => { view.focus(); cmd(view.state, view.dispatch, view); };
@@ -69,10 +92,6 @@ export function showContextMenu(view: EditorView, event: MouseEvent, app: Contex
   if (onImage) {
     const node = (sel as NodeSelection).node;
     const pos = sel.from;
-    const setWrap = (float: string | null) => {
-      const wrap = float ? { type: float === "center" ? "topAndBottom" : "square", float } : null;
-      view.dispatch(view.state.tr.setNodeMarkup(pos, undefined, { ...node.attrs, kind: float ? "anchor" : "inline", wrap }));
-    };
     items.push(
       { label: "Cut", key: key("cut") || "Ctrl+X", action: () => { view.focus(); document.execCommand("cut"); } },
       { label: "Copy", key: "Ctrl+C", action: () => { view.focus(); document.execCommand("copy"); } },
@@ -83,14 +102,23 @@ export function showContextMenu(view: EditorView, event: MouseEvent, app: Contex
         const ratio = node.attrs.h / node.attrs.w;
         view.dispatch(view.state.tr.setNodeMarkup(pos, undefined, { ...node.attrs, w: Math.round(cw), h: Math.round(cw * ratio) }));
       } },
-      { label: "Text wrapping", submenu: [
-        { label: "In line with text", checked: node.attrs.kind !== "anchor" || !node.attrs.wrap?.float, action: () => setWrap(null) },
-        { label: "Left of text", checked: node.attrs.wrap?.float === "left", action: () => setWrap("left") },
-        { label: "Right of text", checked: node.attrs.wrap?.float === "right", action: () => setWrap("right") },
-        { label: "Centered, text above and below", checked: node.attrs.wrap?.float === "center", action: () => setWrap("center") },
-      ] },
+      ...floatItems(view, node, pos),
       { sep: true },
       { label: "Delete image", key: "Del", action: () => view.dispatch(view.state.tr.deleteSelection()) },
+    );
+    showMenu({ x: event.clientX, y: event.clientY }, items);
+    return true;
+  }
+
+  if (sel instanceof NodeSelection && (sel.node.type === schema.nodes.textbox || sel.node.type === schema.nodes.opaque_inline && canFloat(sel.node))) {
+    const box = sel.node.type === schema.nodes.textbox;
+    items.push(
+      { label: "Cut", key: "Ctrl+X", action: () => { view.focus(); document.execCommand("cut"); } },
+      { label: "Copy", key: "Ctrl+C", action: () => { view.focus(); document.execCommand("copy"); } },
+      { sep: true },
+      ...floatItems(view, sel.node, sel.from),
+      { sep: true },
+      { label: box ? "Delete text box" : "Delete drawing", key: "Del", action: () => { view.dispatch(view.state.tr.deleteSelection()); view.focus(); } },
     );
     showMenu({ x: event.clientX, y: event.clientY }, items);
     return true;
@@ -140,10 +168,10 @@ export function showContextMenu(view: EditorView, event: MouseEvent, app: Contex
     { label: "Font…", key: key("fontbox"), action: () => app.focusFontFamily() },
     { label: "Paragraph…", action: () => app.paragraphDialog() },
     { label: "Align", submenu: [
-      { label: "Left", key: key("left"), checked: !pp.jc || pp.jc === "left" || pp.jc === "start", action: () => run(C.setAlign("left")) },
-      { label: "Center", key: key("center"), checked: pp.jc === "center", action: () => run(C.setAlign("center")) },
-      { label: "Right", key: key("right"), checked: pp.jc === "right" || pp.jc === "end", action: () => run(C.setAlign("right")) },
-      { label: "Justify", key: key("justify"), checked: pp.jc === "both", action: () => run(C.setAlign("both")) },
+      { label: "Left", key: key("left"), checked: C.currentAlign(state) === "left", action: () => run(C.setAlign("left")) },
+      { label: "Center", key: key("center"), checked: C.currentAlign(state) === "center", action: () => run(C.setAlign("center")) },
+      { label: "Right", key: key("right"), checked: C.currentAlign(state) === "right", action: () => run(C.setAlign("right")) },
+      { label: "Justify", key: key("justify"), checked: C.currentAlign(state) === "both", action: () => run(C.setAlign("both")) },
     ] },
     { label: "List", submenu: [
       { label: "Bullets", key: key("bullets"), action: () => run(C.toggleList("bullet")) },
@@ -154,6 +182,12 @@ export function showContextMenu(view: EditorView, event: MouseEvent, app: Contex
     ] },
     { label: "Clear formatting", key: key("clear"), action: () => run(C.clearFormatting) },
   );
+  const box = floatAt(state, true);
+  if (box) items.push({ sep: true }, { label: "Text box", submenu: [
+    ...floatItems(view, box.node, box.pos),
+    { sep: true },
+    { label: "Select text box", action: () => { view.focus(); view.dispatch(view.state.tr.setSelection(NodeSelection.create(view.state.doc, box.pos))); } },
+  ] });
   if (inTable) {
     items.push({ sep: true }, { label: "Table", submenu: tableMenu(view, app) });
   } else {

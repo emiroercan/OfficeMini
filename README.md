@@ -30,7 +30,7 @@ One binary, two editors: opening a spreadsheet starts the Sheets editor, which s
 - LaTeX math, typeset with KaTeX (bundled, works offline, loaded only when a document has formulas). In Markdown: `$…$` inline, `$$…$$` display, and fenced code blocks tagged `latex`, `math` or `tex` render as display equations. The `$` rules follow pandoc, so prices such as "$5 and $10" stay text, and `\$` is a literal dollar; `\[…\]` and `\(…\)` are not treated as math because Markdown uses them for escaped brackets. Every formula is written back in the spelling it was read in. Insert > Equation (Alt+=) opens an editor with live preview; double-click or Enter edits a formula. Pasting from pages rendered with KaTeX, MathJax or MathML keeps the TeX source. In `.docx` files formulas are stored as their `$…$` text for now (Word's own equation format is not written yet).
 - Markdown reading themes (View menu): Light, Sepia, Vintage, Solarized, Mist, Night, Dusk or custom paper/text colours, plus a reading font (serif, sans-serif, book, monospace or any installed font by name). Code and formulas keep their own fonts. Word documents keep their own formatting, and printing always uses white paper.
 - File > Export as PDF (Ctrl+Shift+E) writes the pages as shown, including formulas, straight to a file: WebKit's print-to-file on Linux, WebView2's PrintToPdf on Windows; on macOS it opens the print dialog, whose PDF button does the same.
-- Images: insert, paste, drag onto the window, resize by dragging corners, wrap left/right/inline. SVG, PNG, JPEG, GIF, and EMF/WMF with embedded bitmaps.
+- Images: insert, paste, drag onto the window, resize by dragging corners. Pictures, text boxes and drawings stand where the document puts them, on the page or beside the text; drag them (a text box by its edge), use the alignment buttons, or right-click for text wrapping and position. SVG, PNG, JPEG, GIF, and EMF/WMF with embedded bitmaps.
 - Find and replace: match case, whole word, regular expressions with `$1` groups, search inside a selection, case-preserving replacement, Turkish-aware case folding (`i`, `İ`, `ı`, `I` match), wrap-around, live match count. Enter/Shift+Enter step, Ctrl+Enter replaces all, Alt+C/W/R/S/P toggle the options.
 - Dark mode (`Ctrl+Shift+D`): the interface and the page go dark; dark text becomes light and light fills become dark while hues are kept, transparent images get a light plate so logos stay visible, photos are left alone. Printing always uses the light theme.
 - Markdown files can be edited rendered or as raw source (`Ctrl+Alt+M`, or the "Markdown source" button in the status bar); images referenced by relative paths are loaded from the file's folder.
@@ -130,12 +130,13 @@ The `Release` workflow builds Windows, Linux and macOS installers, signs them wi
 
 ## Tests
 
-`npm test` runs the unit tests (vitest): formulas, number formats, CSV and workbook round trips, DOCX and Markdown round trips, editor commands. `npm run test:sheets` works the Sheets editor in headless Chrome with real key presses and mouse drags, and `npm run test:ext` does the same for the browser extension. `OM_HEADED=1` shows the browser.
+`npm test` runs the unit tests (vitest): formulas, number formats, CSV and workbook round trips, DOCX and Markdown round trips, editor commands. `npm run test:sheets` works the Sheets editor in headless Chrome with real key presses and mouse drags, `npm run test:words` checks the places of pictures and text boxes on screen and on paper, and `npm run test:ext` does the same for the browser extension. `OM_HEADED=1` shows the browser.
 
 ## Known limitations
 
 - Screen pagination is computed from the rendered flow; it matches Word closely for ordinary documents but not for complex float-heavy layouts.
-- Shapes other than pictures and text boxes are shown as placeholders (they are preserved in the file).
+- Shapes are drawn with their outline and fill, without shadows and other effects; charts and SmartArt are shown as placeholders (all are preserved in the file).
+- Text beside a floating picture is set on its wider side only; Word uses both.
 - Footnotes, comments and tracked changes are preserved but not shown or editable.
 - Multi-section documents use the last section's page setup for all pages.
 - Fonts not installed on the machine fall back to metric-compatible or generic families.

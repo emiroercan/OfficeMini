@@ -478,19 +478,26 @@ export function borderCss(b: Border | null | undefined): string {
 
 export const AUTO_SPACING_TWIPS = 280; // Word's "auto" paragraph spacing (14pt)
 
+/** Where the lines stand on the page. In a right-to-left paragraph the file's "left" is the side the text begins on: the right. */
+export function sideOf(p: ParaProps): "left" | "center" | "right" | "both" {
+  if (p.jc === "center") return "center";
+  if (p.jc && !["left", "start", "right", "end"].includes(p.jc)) return "both";
+  return (p.jc === "right" || p.jc === "end") !== !!p.bidi ? "right" : "left";
+}
+
 /**
  * CSS for a paragraph from its effective props. `font`/`size` are the effective
  * run font and size in the paragraph (used for line-height calculations).
  */
 export function paraCss(p: ParaProps, effFont: string | null | undefined, effSizeHalfPt: number, inTable: boolean): string {
   let s = "";
-  switch (p.jc) {
+  switch (sideOf(p)) {
     case "center": s += "text-align:center;"; break;
-    case "right": case "end": s += "text-align:right;"; break;
-    case "both": case "distribute": s += "text-align:justify;"; break;
-    case "left": case "start": s += "text-align:left;"; break;
+    case "right": s += "text-align:right;"; break;
+    case "both": s += "text-align:justify;"; break;
+    case "left": if (p.jc) s += "text-align:left;"; break;
   }
-  const left = p.indLeft || 0, right = p.indRight || 0;
+  const left = (p.bidi ? p.indRight : p.indLeft) || 0, right = (p.bidi ? p.indLeft : p.indRight) || 0;
   let textIndent = 0;
   if (p.indHanging) textIndent = -p.indHanging;
   else if (p.indFirstLine) textIndent = p.indFirstLine;

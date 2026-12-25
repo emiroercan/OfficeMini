@@ -2,11 +2,13 @@
 // content jumps from one page box to the next. Print uses the same breaks
 // (the inter-page gap collapses to 0 in print CSS), so screen == paper.
 import { layoutMath } from "./math";
+import { layoutFloats, layoutPageFloats, setFloatGeometry, setFloatZoom, wrapElement, WrapSpace } from "./floats";
 import { Plugin, PluginKey, EditorState, Transaction } from "prosemirror-state";
 import { Decoration, DecorationSet, EditorView } from "prosemirror-view";
 import { DOMSerializer, Node as PMNode } from "prosemirror-model";
 import { schema, SectProps } from "../schema";
 import { twipsToPx } from "../docx/units";
+import { ctx } from "../docx/styles";
 import type { HeaderFooter } from "../docx/parse";
 
 export const paginationKey = new PluginKey<PagState>("pagination");
@@ -17,7 +19,7 @@ export const paginationKey = new PluginKey<PagState>("pagination");
  * `cell`/`row`: end of the table cell and row the break is in, when a row is split.
  */
 export interface Break { pos: number; gap: number; inline: boolean; page: number; tail: number; sheets: number; cell?: number; row?: number; }
-export interface PagState { breaks: Break[]; pageCount: number; mode: "page" | "continuous"; }
+export interface PagState { breaks: Break[]; wraps: WrapSpace[]; pageCount: number; mode: "page" | "continuous"; }
 
 export interface PageGeom {
   pageW: number; pageH: number; marT: number; marR: number; marB: number; marL: number;
@@ -25,7 +27,7 @@ export interface PageGeom {
 }
 
 let zoomFactor = 1;
-export function setZoomFactor(z: number) { zoomFactor = z; }
+export function setZoomFactor(z: number) { zoomFactor = z; setFloatZoom(z); }
 export const PAGE_GAP = 18;
 
 let hfProvider: { headers: Map<string, HeaderFooter>; footers: Map<string, HeaderFooter> } | null = null;
@@ -63,9 +65,11 @@ function spacer(b: Break): HTMLElement {
   return both;
 }
 
-function decorationsFor(doc: PMNode, breaks: Break[]): DecorationSet {
-  return DecorationSet.create(doc, breaks.map((b, i) =>
-    Decoration.widget(b.pos, () => spacer(b), { side: -1, key: "pg" + i + ":" + b.pos + ":" + Math.round(b.gap) + (b.inline ? "i" : "b") + b.sheets, ignoreSelection: true })));
+function decorationsFor(doc: PMNode, breaks: Break[], wraps: WrapSpace[]): DecorationSet {
+  return DecorationSet.create(doc, [...wraps.map((w) =>
+    Decoration.widget(w.pos + 1, () => wrapElement(w), { side: -1, key: "wr" + JSON.stringify(w), ignoreSelection: true })),
+  ...breaks.map((b, i) =>
+    Decoration.widget(b.pos, () => spacer(b), { side: -1, key: "pg" + i + ":" + b.pos + ":" + Math.round(b.gap) + (b.inline ? "i" : "b") + b.sheets, ignoreSelection: true }))]);
 }
 
 // ---------------------------------------------------------------------------
@@ -127,9 +131,9 @@ export function measure(view: EditorView, geom: PageGeom): MeasureResult {
         if (n.nodeType === 3) { range.selectNodeContents(n); for (const r of Array.from(range.getClientRects())) if (r.height > 0) rects.push(r); continue; }
         if (n.nodeType !== 1) continue;
         const e = n as HTMLElement, c = e.classList;
-        if (c.contains("om-abs") || c.contains("om-pagebreak-label")) continue;
-        // A formula is hundreds of elements and never divided: its box is enough.
-        const math = c.contains("om-math");
+        if (c.contains("om-abs") || c.contains("om-pagebreak-label") || c.contains("om-wrap")) continue;
+        // A formula is hundreds of elements and never divided: its box is enough. A cropped picture is larger than its frame.
+        const math = c.contains("om-math") || c.contains("om-img-wrap") || c.contains("om-art");
         if (math || e.tagName === "IMG" || c.contains("om-shape") || c.contains("om-textbox") || c.contains("om-pagebreak")) { const r = e.getBoundingClientRect(); if (r.height > 0) rects.push(r); }
         if (!math) collect(e);
       }
@@ -255,7 +259,6 @@ export function measure(view: EditorView, geom: PageGeom): MeasureResult {
     page = endPage; pageStart = bottom - endUsed;
   };
 
-  const floats = !!dom.querySelector(".om-float-left, .om-float-right");
   const walkBlocks = (parentPos: number, parent: PMNode) => {
     // The elements stand in the order of the blocks. view.nodeDOM() counts from the first one every
     // time, which adds up in a long document.
@@ -269,10 +272,7 @@ export function measure(view: EditorView, geom: PageGeom): MeasureResult {
       if (!el || !(el instanceof HTMLElement)) return;
       const r = el.getBoundingClientRect();
       const top = rawY(rel(r.top));
-      let bottom = rawY(rel(r.bottom));
-      if (floats) for (const f of Array.from(el.querySelectorAll<HTMLElement>(".om-float-left, .om-float-right"))) {
-        bottom = Math.max(bottom, rawY(rel(f.getBoundingClientRect().bottom)));
-      }
+      const bottom = rawY(rel(r.bottom));
       const pbb = node.type === schema.nodes.paragraph && el.getAttribute("data-pbb") === "1";
       if ((forcedNext || pbb) && pos > 0 && top > pageStart + 1) { breakAt(pos, top, false, el); }
       forcedNext = false;
@@ -338,15 +338,20 @@ export function measure(view: EditorView, geom: PageGeom): MeasureResult {
 // Layout passes run before pagination: tab stops and anchored objects.
 
 /** Size tab elements so text after them lands on the next tab stop (Word rules). */
-export function layoutTabs(view: EditorView) {
-  const dom = view.dom as HTMLElement;
+export function layoutTabs(dom: HTMLElement) {
   const tabs = dom.querySelectorAll<HTMLElement>(".om-tab");
   if (!tabs.length) return;
-  const editorRect = dom.getBoundingClientRect();
-  const padL = parseFloat(getComputedStyle(dom).paddingLeft) || 0;
-  const padR = parseFloat(getComputedStyle(dom).paddingRight) || 0;
-  const contentLeft = editorRect.left + padL * zoomFactor;
-  const contentW = (editorRect.width / zoomFactor) - padL - padR;
+  // Stops count from the left edge of the text area: that of the page, the cell, the box, the header.
+  const areas = new Map<Element, { left: number; width: number }>();
+  const areaOf = (para: HTMLElement) => {
+    const box = para.parentElement!.closest<HTMLElement>("td, .om-textbox-content, .page-hf") || dom;
+    let a = areas.get(box);
+    if (!a) {
+      const r = box.getBoundingClientRect(), cs = getComputedStyle(box), n = (k: string) => parseFloat(cs.getPropertyValue(k)) || 0, left = n("padding-left") + box.clientLeft;
+      areas.set(box, a = { left: r.left + left * zoomFactor, width: r.width / zoomFactor - left - n("padding-right") - n("border-right-width") });
+    }
+    return a;
+  };
   const defaultTab = Math.max(8, twipsToPx(ctxDefaultTabStop()));
   let lastPara: HTMLElement | null = null;
   let stops: { pos: number; val: string }[] = [];
@@ -355,8 +360,6 @@ export function layoutTabs(view: EditorView) {
   for (const tab of Array.from(tabs)) {
     const para = tab.closest<HTMLElement>(".om-p");
     if (!para) continue;
-    // Tabs inside an absolutely positioned text box are relative to that box: skip (rare).
-    if (tab.closest(".om-abs")) { tab.style.width = ""; continue; }
     if (para !== lastPara) {
       lastPara = para;
       stops = (para.getAttribute("data-tabs") || "").split(";").filter(Boolean).map((s) => { const [p, v] = s.split(":"); return { pos: twipsToPx(parseInt(p, 10)), val: v || "left" }; }).filter((s) => s.val !== "clear").sort((a, b) => a.pos - b.pos);
@@ -365,7 +368,7 @@ export function layoutTabs(view: EditorView) {
       indR = twipsToPx(parseInt(para.getAttribute("data-indr") || "0", 10));
     }
     const r = tab.getBoundingClientRect();
-    const x = (r.left - contentLeft) / zoomFactor;
+    const area = areaOf(para), x = (r.left - area.left) / zoomFactor;
     let stop: number | null = null, kind = "left";
     for (const s of stops) if (s.pos > x + 0.5) { stop = s.pos; kind = s.val; break; }
     if (hang !== null && hang > x + 0.5 && (stop === null || hang < stop)) { stop = hang; kind = "left"; }
@@ -381,7 +384,7 @@ export function layoutTabs(view: EditorView) {
       width = stop - x - adj;
       if (width < 0) width = stop - x;
     }
-    const limit = contentW - indR - x - 1;
+    const limit = area.width - indR - x - 1;
     if (width > limit) width = Math.max(0, limit);
     tab.style.width = Math.max(0, width) + "px";
   }
@@ -410,96 +413,6 @@ function measureAfterTab(tab: HTMLElement, para: HTMLElement, tabRect: DOMRect):
   return Math.max(0, (maxR - Math.max(minL, tabRect.right)) / zoomFactor);
 }
 
-/** Position anchored images / text boxes (absolute when the anchor paragraph carries no text or wrapping is "none"). */
-export function layoutAnchors(view: EditorView, geom: PageGeom | null) {
-  const dom = view.dom as HTMLElement;
-  const anchors = dom.querySelectorAll<HTMLElement>(".om-anchor");
-  if (!anchors.length) return;
-  const editorRect = dom.getBoundingClientRect();
-  const textLenCache = new Map<HTMLElement, number>();
-  const textLen = (para: HTMLElement) => {
-    let n = textLenCache.get(para);
-    if (n !== undefined) return n;
-    n = 0;
-    const walker = document.createTreeWalker(para, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, {
-      acceptNode: (node) => node.nodeType === 1 ? ((node as HTMLElement).classList.contains("om-anchor") ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_SKIP) : NodeFilter.FILTER_ACCEPT,
-    });
-    while (walker.nextNode()) n += (walker.currentNode.nodeValue || "").trim().length;
-    textLenCache.set(para, n);
-    return n;
-  };
-  for (const el of Array.from(anchors)) {
-    const para = el.closest<HTMLElement>(".om-p");
-    if (!para || el.closest(".om-abs") !== el && el.closest(".om-abs")) continue;
-    const wrap = el.getAttribute("data-wrap") || "none";
-    const relV = el.getAttribute("data-relv") || "paragraph";
-    const relH = el.getAttribute("data-relh") || "column";
-    const hasPos = el.hasAttribute("data-offh") || el.hasAttribute("data-alignh") || el.hasAttribute("data-offv") || el.hasAttribute("data-alignv");
-    const abs = hasPos && (wrap === "none" || textLen(para) === 0 || relV === "page" || relV === "margin");
-    el.classList.remove("om-float-left", "om-float-right", "om-block-center");
-    if (!abs) {
-      el.classList.remove("om-abs");
-      el.style.left = ""; el.style.top = "";
-      const f = el.getAttribute("data-float");
-      if (f === "left") el.classList.add("om-float-left"); else if (f === "right") el.classList.add("om-float-right"); else if (f === "center") el.classList.add("om-block-center");
-      continue;
-    }
-    el.classList.add("om-abs");
-    if (el.getAttribute("data-behind") === "1") el.classList.add("om-behind");
-    const pr = para.getBoundingClientRect();
-    const paraLeft = (pr.left - editorRect.left) / zoomFactor, paraTop = (pr.top - editorRect.top) / zoomFactor;
-    const er = el.getBoundingClientRect();
-    const w = er.width / zoomFactor, h = er.height / zoomFactor;
-    const g = geom;
-    const pageW = g ? g.pageW : editorRect.width / zoomFactor, pageH = g ? g.pageH : 0;
-    const marL = g ? g.marL : parseFloat(getComputedStyle(dom).paddingLeft) || 0;
-    const marT = g ? g.effMarT : parseFloat(getComputedStyle(dom).paddingTop) || 0;
-    const marR = g ? g.marR : 0, marB = g ? g.effMarB : 0;
-    const contentW = pageW - marL - marR, contentH = pageH - marT - marB;
-    let pageTop = 0;
-    if (g) {
-      const pos = view.posAtDOM(para, 0);
-      const page = pageAt(view.state, pos);
-      pageTop = (page - 1) * (pageH + PAGE_GAP);
-    }
-    // Horizontal
-    let baseX: number, areaW: number;
-    switch (relH) {
-      case "page": baseX = 0; areaW = pageW; break;
-      case "leftMargin": case "insideMargin": baseX = 0; areaW = marL; break;
-      case "rightMargin": case "outsideMargin": baseX = pageW - marR; areaW = marR; break;
-      case "character": baseX = paraLeft; areaW = contentW; break;
-      default: baseX = marL; areaW = contentW; // margin, column
-    }
-    const alignH = el.getAttribute("data-alignh");
-    const offH = parseFloat(el.getAttribute("data-offh") || "");
-    let x: number;
-    if (alignH === "center") x = baseX + (areaW - w) / 2;
-    else if (alignH === "right" || alignH === "outside") x = baseX + areaW - w;
-    else if (alignH === "left" || alignH === "inside") x = baseX;
-    else x = baseX + (isNaN(offH) ? 0 : offH);
-    // Vertical
-    let baseY: number, areaH: number;
-    switch (relV) {
-      case "page": baseY = pageTop; areaH = pageH; break;
-      case "margin": case "insideMargin": case "outsideMargin": baseY = pageTop + marT; areaH = contentH; break;
-      case "topMargin": baseY = pageTop; areaH = marT; break;
-      case "bottomMargin": baseY = pageTop + pageH - marB; areaH = marB; break;
-      default: baseY = paraTop; areaH = 0; // paragraph, line
-    }
-    const alignV = el.getAttribute("data-alignv");
-    const offV = parseFloat(el.getAttribute("data-offv") || "");
-    let y: number;
-    if (alignV === "center") y = baseY + (areaH - h) / 2;
-    else if (alignV === "bottom" || alignV === "outside") y = baseY + areaH - h;
-    else if (alignV === "top" || alignV === "inside") y = baseY;
-    else y = baseY + (isNaN(offV) ? 0 : offV);
-    x = Math.max(0, Math.min(pageW - Math.min(w, pageW), x));
-    el.style.left = (x - paraLeft) + "px";
-    el.style.top = (y - paraTop) + "px";
-  }
-}
-
 // ---------------------------------------------------------------------------
 // Plugin
 
@@ -513,6 +426,10 @@ let hfHeights = { top: 0, bottom: 0 };
 export function paginationPlugin(opts: PaginationOptions): Plugin<PagState> {
   let scheduled = 0;
   let lastSig = "";
+  let calm = false;   // see layoutFloats()
+  const seen = new Set<string>();
+  /** The same layout again after another one, or no end in sight: something pushes itself about. */
+  const loops = (sig: string) => { const again = seen.has(sig); seen.add(sig); if (again || passes > 9) calm = true; };
   let passes = 0;
 
   let waiting = 0, since = 0, cost = 0;
@@ -534,15 +451,21 @@ export function paginationPlugin(opts: PaginationOptions): Plugin<PagState> {
   };
 
   const run = (view: EditorView) => {
+    setFloatGeometry(() => (paginationKey.getState(view.state)?.mode === "page" ? geomOf(view) : null));
     const st = paginationKey.getState(view.state)!;
     const sect: SectProps = view.state.doc.attrs.sect;
     if (st.mode !== "page") {
       lastSig = ""; // page mode must re-dispatch its breaks when we come back
       applyContinuous(view, sect);
       layoutMath(view, geometry(sect).contentW);
-      layoutTabs(view);
-      layoutAnchors(view, null);
-      if (st.breaks.length) view.dispatch(view.state.tr.setMeta(paginationKey, { breaks: [], pageCount: 1 }).setMeta("addToHistory", false));
+      layoutTabs(view.dom as HTMLElement);
+      const wraps = layoutFloats(view, null, () => 0, calm), key = JSON.stringify(wraps);
+      if (st.breaks.length || key !== JSON.stringify(st.wraps) && passes < 18) {
+        passes++;
+        if (wraps.length) loops(key);
+        view.dispatch(view.state.tr.setMeta(paginationKey, { breaks: [], wraps, pageCount: 1 }).setMeta("addToHistory", false));
+        schedule(view);
+      } else { passes = 0; seen.clear(); }
       opts.pagesEl.innerHTML = "";
       opts.pagesEl.removeAttribute("data-key");
       opts.onPages?.(1);
@@ -553,31 +476,35 @@ export function paginationPlugin(opts: PaginationOptions): Plugin<PagState> {
     ensureHFHeights(opts.pagesEl, geom, sect);
     const geom2 = applyPageStyle(view, sect);
     layoutMath(view, geom2.contentW);
-    layoutTabs(view);
-    layoutAnchors(view, geom2);
+    layoutTabs(view.dom as HTMLElement);
+    const wraps = layoutFloats(view, geom2, (pos) => (pageAt(view.state, pos) - 1) * (geom2.pageH + PAGE_GAP), calm);
     const res = measure(view, geom2);
-    const sig = res.breaks.map((b) => b.pos + ":" + Math.round(b.gap) + ":" + (b.inline ? 1 : 0)).join(",");
-    if (sig !== lastSig && passes < 4) {
+    const sig = res.breaks.map((b) => b.pos + ":" + Math.round(b.gap) + ":" + (b.inline ? 1 : 0)).join(",") + wraps.map((w) => `|${w.pos}${w.push ? "p" : ""}` + w.steps.map((s) => `:${Math.round(s.h)},${Math.round(s.left)},${Math.round(s.right)}`)).join("");
+    // Text that goes round something moves what is anchored below it, so that takes a few more rounds.
+    if (sig !== lastSig && passes < (wraps.length ? 18 : 4)) {
+      if (wraps.length) loops(sig);
       lastSig = sig;
       passes++;
-      view.dispatch(view.state.tr.setMeta(paginationKey, { breaks: res.breaks, pageCount: res.pageCount }).setMeta("addToHistory", false));
+      view.dispatch(view.state.tr.setMeta(paginationKey, { breaks: res.breaks, wraps, pageCount: res.pageCount }).setMeta("addToHistory", false));
       schedule(view); // verify after re-render
       return;
     }
     passes = 0;
+    seen.clear();
     renderPages(opts.pagesEl, geom2, res.pageCount, sect);
+    (view.dom as HTMLElement).style.setProperty("--sheets", String(res.pageCount));
     opts.onPages?.(res.pageCount);
   };
 
   return new Plugin<PagState>({
     key: paginationKey,
     state: {
-      init: () => ({ breaks: [], pageCount: 1, mode: "page" }),
+      init: () => ({ breaks: [], wraps: [], pageCount: 1, mode: "page" }),
       apply(tr, prev) {
         const meta = tr.getMeta(paginationKey) as Partial<PagState> | undefined;
         let next = meta ? { ...prev, ...meta } : prev;
         if (tr.docChanged && !(meta && meta.breaks)) {
-          next = { ...next, breaks: next.breaks.map((b) => ({ ...b, pos: tr.mapping.map(b.pos) })) };
+          next = { ...next, breaks: next.breaks.map((b) => ({ ...b, pos: tr.mapping.map(b.pos) })), wraps: next.wraps.map((w) => ({ ...w, pos: tr.mapping.map(w.pos) })).filter((w) => tr.doc.nodeAt(w.pos)?.isTextblock) };
         }
         return next;
       },
@@ -585,8 +512,8 @@ export function paginationPlugin(opts: PaginationOptions): Plugin<PagState> {
     props: {
       decorations(state: EditorState) {
         const st = paginationKey.getState(state)!;
-        if (st.mode !== "page" || !st.breaks.length) return null;
-        return decorationsFor(state.doc, st.breaks);
+        const breaks = st.mode === "page" ? st.breaks : [];
+        return breaks.length || st.wraps.length ? decorationsFor(state.doc, breaks, st.wraps) : null;
       },
     },
     view(view) {
@@ -616,9 +543,16 @@ function applyPageStyle(view: EditorView, sect: SectProps): PageGeom {
   dom.style.width = geom.pageW + "px";
   dom.style.padding = `${geom.effMarT}px ${geom.marR}px ${geom.effMarB}px ${geom.marL}px`;
   dom.style.minHeight = geom.pageH + "px";
+  dom.style.setProperty("--sheet-h", geom.pageH + "px");
   dom.style.setProperty("--content-h", geom.contentH + "px");
   dom.style.background = "transparent";
   return geom;
+}
+
+/** The page as it is laid out now, its margins widened by what stands in header and footer. */
+function geomOf(view: EditorView): PageGeom {
+  const sect: SectProps = view.state.doc.attrs.sect, base = geometry(sect);
+  return geometry(sect, Math.max(base.marT, base.headerDist + hfHeights.top), Math.max(base.marB, base.footerDist + hfHeights.bottom));
 }
 
 function applyContinuous(view: EditorView, sect: SectProps) {
@@ -643,6 +577,8 @@ function ensureHFHeights(pagesEl: HTMLElement, geom: PageGeom, sect: SectProps) 
   probe.style.visibility = "hidden";
   renderHF(probe, 2, 2, geom, sect);
   pagesEl.appendChild(probe);
+  layoutTabs(probe);
+  layoutPageFloats(probe, geom);
   const h = probe.querySelector<HTMLElement>(".page-hf.header");
   const f = probe.querySelector<HTMLElement>(".page-hf.footer");
   hfHeights = {
@@ -674,6 +610,7 @@ function renderPages(pagesEl: HTMLElement, geom: PageGeom, count: number, sect: 
     frag.appendChild(p);
   }
   pagesEl.appendChild(frag);
+  if (hfProvider) for (const p of Array.from(pagesEl.children)) { layoutTabs(p as HTMLElement); layoutPageFloats(p as HTMLElement, geom); }
 }
 
 function updatePageNumbers(pagesEl: HTMLElement, count: number) {
@@ -684,8 +621,9 @@ let cachedHF = new Map<string, HTMLElement>();
 export function resetHeaderFooterCache() { cachedHF = new Map(); hfHeights = { top: 0, bottom: 0 }; }
 
 function pickHF(map: { default?: string; first?: string; even?: string }, page: number, titlePg: boolean): string | undefined {
-  if (page === 1 && titlePg && map.first !== undefined) return map.first;
-  if (page % 2 === 0 && map.even) return map.even;
+  if (page === 1 && titlePg) return map.first;
+  // Files often carry headers for even pages that are switched off.
+  if (page % 2 === 0 && ctx.evenOddHeaders) return map.even;
   return map.default;
 }
 

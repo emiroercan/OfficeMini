@@ -38,7 +38,8 @@ import { findPlugin } from "./find";
 import { paginationPlugin } from "./pagination";
 import { MathView } from "./math";
 import { isPlainHtml, markdownTyping, pasteMarkdown } from "./mdtyping";
-import { ImageView } from "./nodeviews";
+import { ImageView, TextboxView } from "./nodeviews";
+import { grab } from "./floats";
 import { normalizeHtml, htmlParser } from "../md/markdown";
 
 export interface EditorOptions {
@@ -103,7 +104,7 @@ class ClipboardSerializer extends DOMSerializer {
     }
     const images: PMNode[] = [];
     fragment.descendants((n) => { if (n.type === schema.nodes.image) images.push(n); });
-    out.querySelectorAll("img").forEach((img, i) => {
+    Array.from(out.querySelectorAll("img")).filter((img) => !img.closest(".om-art")).forEach((img, i) => {
       const m = images[i] && /^blob:/.test(img.getAttribute("src") || "") ? imageBytes(images[i].attrs) : null;
       if (!m || m.bytes.length > 8e6) return;
       let bin = "";
@@ -322,6 +323,7 @@ export function createEditor(doc: PMNode, opts: EditorOptions): EditorHandle {
     nodeViews: {
       image: (node, view, getPos) => new ImageView(node, view, getPos as () => number | undefined),
       math: (node, view, getPos) => new MathView(node, view, getPos as () => number | undefined),
+      textbox: (node, view, getPos) => new TextboxView(node, view, getPos as () => number | undefined),
     },
     dispatchTransaction(tr) {
       const newState = view.state.apply(tr);
@@ -332,7 +334,7 @@ export function createEditor(doc: PMNode, opts: EditorOptions): EditorHandle {
       contextmenu(v, e) { return opts.onContextMenu(v, e as MouseEvent); },
       // Middle click: on Linux the webview pastes the primary selection natively; on Windows
       // Chromium autoscrolls. Both are native; we only make sure focus lands in the editor.
-      mousedown(v, e) { if ((e as MouseEvent).button === 1) v.focus(); return false; },
+      mousedown(v, e) { if ((e as MouseEvent).button === 1) v.focus(); return grab(v, e as MouseEvent); },
     },
     scrollMargin: 40,
     scrollThreshold: 40,
@@ -353,6 +355,7 @@ export function redrawView(view: EditorView) {
   view.setProps({ nodeViews: {
     image: (node, v, getPos) => new ImageView(node, v, getPos as () => number | undefined),
     math: (node, v, getPos) => new MathView(node, v, getPos as () => number | undefined),
+    textbox: (node, v, getPos) => new TextboxView(node, v, getPos as () => number | undefined),
   } });
 }
 

@@ -1,8 +1,9 @@
 // ProseMirror schema modelled closely on WordprocessingML so documents round-trip.
-import { Schema, NodeSpec, MarkSpec, Node as PMNode, Mark } from "prosemirror-model";
+import { Schema, NodeSpec, MarkSpec, Node as PMNode, Mark, DOMSerializer } from "prosemirror-model";
 import { ctx } from "./docx/styles";
 import { ParaProps, RunProps, TableProps, RowProps, CellProps, Border, runCss, paraCss, merge, borderCss, cssColor, cssBgColor, cssTextColor, fontStack } from "./docx/props";
 import { twipsToPx, fmt, twipsToPt } from "./docx/units";
+import { Art, Crop, svgOf } from "./docx/shapes";
 
 export interface SectProps {
   pgW: number; pgH: number; // twips
@@ -273,6 +274,9 @@ const image: NodeSpec = {
     origW: { default: null }, // px size when the drawing was parsed
     origH: { default: null },
     ext: { default: null },
+    crop: { default: null },  // {l, t, r, b}: parts of the picture that are cut off, 0…1
+    turn: { default: null },  // {rot, flipH, flipV}
+    inlined: { default: false },   // was floating in the file and was put in the line here
   },
   parseDOM: [{
     tag: "img[src]",
@@ -297,22 +301,33 @@ const image: NodeSpec = {
     },
   }],
   toDOM(node) {
-    const a = node.attrs;
-    let cls = "om-img";
-    let style = `width:${fmt(a.w)}px;height:${fmt(a.h)}px;`;
-    const attrs: Record<string, string> = { src: a.src, alt: a.alt || "", draggable: "false" };
-    if (a.kind === "anchor" && a.wrap) {
-      if (a.wrap.float === "left") { cls += " om-float-left"; style += `margin-right:${a.wrap.distR ?? 8}px;`; }
-      else if (a.wrap.float === "right") { cls += " om-float-right"; style += `margin-left:${a.wrap.distL ?? 8}px;`; }
-      else if (a.wrap.float === "center") cls += " om-block-center";
-      if (a.wrap.behind) cls += " om-behind";
-      Object.assign(attrs, anchorAttrs(a.wrap));
-      cls += " om-anchor";
-    }
-    attrs.class = cls; attrs.style = style;
-    return ["img", attrs];
+    const a = node.attrs, attrs: Record<string, string> = { class: "om-img", style: pictureCss(a as any) };
+    if (a.kind === "anchor" && a.wrap) { Object.assign(attrs, anchorAttrs(a.wrap)); attrs.class += " om-anchor"; }
+    const img: Record<string, string> = { src: a.src, alt: a.alt || "", draggable: "false" };
+    if (!a.crop && !a.turn) return ["img", { ...img, ...attrs }];
+    attrs.class += " om-img-crop";
+    return ["span", attrs, ["span", { class: "om-img-clip", style: turnCss(a.turn) }, ["img", { ...img, style: cropCss(a.crop) }]]];
   },
 };
+
+/**
+ * Size of a picture. In the text it is never wider than its line nor higher than a page (Word cuts it
+ * off there), and keeps its proportions; a floating one has the size the file gives.
+ */
+export function pictureCss(a: { w: number; h: number; kind?: string; wrap?: unknown }): string {
+  const w = Math.max(1, a.w), h = Math.max(1, a.h);
+  if (a.kind === "anchor" && a.wrap) return `width:${fmt(w)}px;height:${fmt(h)}px;`;
+  return `width:min(${fmt(w)}px, 100%, calc(var(--content-h, 100000px) * ${fmt(w / h, 5)} * 0.98));height:auto;aspect-ratio:${fmt(w)} / ${fmt(h)};`;
+}
+/** The whole picture inside a frame that shows the part that was not cut off. */
+export function cropCss(c: Crop | null): string {
+  if (!c) return "";
+  const w = 1 / (1 - c.l - c.r), h = 1 / (1 - c.t - c.b);
+  return `position:absolute;max-width:none;width:${fmt(w * 100, 3)}%;height:${fmt(h * 100, 3)}%;left:${fmt(-c.l * w * 100, 3)}%;top:${fmt(-c.t * h * 100, 3)}%;`;
+}
+export function turnCss(t: { rot: number; flipH: boolean; flipV: boolean } | null): string {
+  return t ? `transform:${t.rot ? `rotate(${fmt(t.rot)}deg) ` : ""}${t.flipH || t.flipV ? `scale(${t.flipH ? -1 : 1},${t.flipV ? -1 : 1})` : ""};` : "";
+}
 
 /** Data attributes describing an anchored object's position; consumed by the layout pass. */
 export function anchorAttrs(wrap: any): Record<string, string> {
@@ -325,6 +340,7 @@ export function anchorAttrs(wrap: any): Record<string, string> {
   if (wrap.alignV) o["data-alignv"] = wrap.alignV;
   if (wrap.float) o["data-float"] = wrap.float;
   if (wrap.behind) o["data-behind"] = "1";
+  o["data-dist"] = [wrap.distT ?? 0, wrap.distR ?? 8, wrap.distB ?? 0, wrap.distL ?? 8].map((n: number) => fmt(n || 0)).join(" ");
   return o;
 }
 
@@ -343,26 +359,66 @@ const textbox: NodeSpec = {
     wrap: { default: null },
     rPr: { default: null },   // raw w:rPr of the run holding the box (kept off the marks: it must not style the text inside)
     contentPath: { default: "txbx" },
+    sized: { default: false },     // given another size here
+    inlined: { default: false },   // taken into the line here (`wrap` is null then)
   },
   parseDOM: [{ tag: "span.om-textbox", getAttrs: () => ({}) }],
-  toDOM(node) {
-    const a = node.attrs;
-    let style = "";
-    if (a.w) style += `width:${fmt(a.w)}px;`;
-    if (a.h) style += `min-height:${fmt(a.h)}px;`;
-    const s = a.style || {};
+  toDOM(node) { return ["span", textboxAttrs(node.attrs), ["div", { class: "om-textbox-content" }, 0]]; },
+};
+
+export function textboxAttrs(a: Record<string, any>): Record<string, string> {
+  const s = a.style || {}, attrs: Record<string, string> = {};
+  let style = "", cls = "om-textbox";
+  if (a.w) style += `width:${fmt(a.w)}px;`;
+  if (a.h && !s.auto) style += `min-height:${fmt(a.h)}px;`;
+  if (s.path && a.w && a.h) {
+    // An arrow, a callout or the like: drawn behind the text.
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${fmt(a.w)} ${fmt(a.h)}" preserveAspectRatio="none"><path d="${s.path}" fill="${s.fill ? plain(cssBgColor(s.fill)) : "none"}" ${s.line ? `stroke="${plain(cssTextColor(s.line))}" stroke-width="${fmt(s.lineW || 1)}"` : ""}/></svg>`;
+    style += `background:url("data:image/svg+xml,${encodeURIComponent(svg)}") 0 0 / 100% 100% no-repeat;`;
+  } else {
     if (s.fill) style += `background-color:${cssBgColor(s.fill)};`;
     if (s.line) style += `border:${fmt(s.lineW || 1)}px solid ${cssTextColor(s.line)};`;
-    style += `padding:${fmt(s.padT ?? 3.6)}pt ${fmt(s.padR ?? 7.2)}pt ${fmt(s.padB ?? 3.6)}pt ${fmt(s.padL ?? 7.2)}pt;`;
-    let cls = "om-textbox";
-    const attrs: Record<string, string> = {};
-    if (a.wrap?.float === "left") cls += " om-float-left";
-    else if (a.wrap?.float === "right") cls += " om-float-right";
-    if (a.kind === "anchor" && a.wrap) { cls += " om-anchor"; Object.assign(attrs, anchorAttrs(a.wrap)); }
-    attrs.class = cls; attrs.style = style;
-    return ["span", attrs, ["div", { class: "om-textbox-content" }, 0]];
-  },
-};
+    if (s.radius) style += `border-radius:${s.radius};`;
+  }
+  if (s.valign) { cls += " om-valign"; style += `justify-content:${s.valign === "center" ? "center" : "flex-end"};`; }
+  if (s.rot) style += `transform:rotate(${fmt(s.rot)}deg);`;
+  style += `padding:${fmt(s.padT ?? 3.6)}pt ${fmt(s.padR ?? 7.2)}pt ${fmt(s.padB ?? 3.6)}pt ${fmt(s.padL ?? 7.2)}pt;`;
+  if (a.kind === "anchor" && a.wrap) { cls += " om-anchor"; Object.assign(attrs, anchorAttrs(a.wrap)); }
+  attrs.class = cls; attrs.style = style;
+  return attrs;
+}
+/** SVG in a data address knows no variables of the page. */
+const plain = (c: string) => (c.startsWith("var(") ? getComputedStyle(document.documentElement).getPropertyValue(c.slice(4, -1).split(",")[0]).trim() || "#000" : c);
+
+/** A drawing that is shown and kept, but not edited. */
+function artDom(a: Record<string, any>): HTMLElement {
+  const art = a.art as Art, dom = document.createElement("span"), px = (n: number) => fmt(n) + "px";
+  dom.className = "om-shape om-art";
+  dom.contentEditable = "false";
+  if (a.text) dom.title = a.text;
+  if (art.rule) { dom.classList.add("om-rule"); dom.style.cssText = `height:${px(art.h)};background:${cssTextColor(art.rule)};`; return dom; }
+  dom.style.cssText = `width:${px(art.w)};height:${px(art.h)};`;
+  if (a.wrap) { dom.classList.add("om-anchor"); for (const [k, v] of Object.entries(anchorAttrs(a.wrap))) dom.setAttribute(k, v); }
+  for (const it of art.items) {
+    const e = document.createElement("span"), turn = turnCss(it.rot || it.flipH || it.flipV ? { rot: it.rot || 0, flipH: !!it.flipH, flipV: !!it.flipV } : null);
+    e.style.cssText = `position:absolute;display:block;left:${px(it.x)};top:${px(it.y)};width:${px(it.w)};height:${px(it.h)};${turn}`;
+    if (it.path) e.append(svgOf(it, (c, line) => plain(line ? cssTextColor(c) : cssBgColor(c))));
+    else if (it.src) {
+      const img = document.createElement("img");
+      img.src = it.src; img.alt = ""; img.draggable = false;
+      img.style.cssText = it.crop ? cropCss(it.crop) : "width:100%;height:100%;";
+      e.style.overflow = "hidden"; if (it.round) e.style.borderRadius = it.round;
+      e.append(img);
+    } else if (it.blocks) {
+      const p = it.pad || [];
+      e.style.cssText += `box-sizing:border-box;display:flex;flex-direction:column;justify-content:${it.valign === "center" ? "center" : it.valign === "end" ? "flex-end" : "flex-start"};padding:${p.map((n: number) => fmt(n) + "pt").join(" ")};`;
+      const to = DOMSerializer.fromSchema(schema);
+      for (const b of it.blocks) { try { e.append(to.serializeNode(PMNode.fromJSON(schema, b))); } catch { /* text that cannot be shown stays in the file */ } }
+    }
+    dom.append(e);
+  }
+  return dom;
+}
 
 const opaque_inline: NodeSpec = {
   inline: true,
@@ -377,12 +433,16 @@ const opaque_inline: NodeSpec = {
     w: { default: null },
     h: { default: null },
     field: { default: null },   // instruction for simple fields (PAGE, NUMPAGES...)
+    wrap: { default: null },    // shape: its place when it floats, as for pictures
+    art: { default: null },     // shape: what to draw (docx/shapes.ts)
+    inlined: { default: false },
   },
-  toDOM(node) {
+  toDOM(node): any {
     const a = node.attrs;
     if (a.kind === "marker") return ["span", { class: "om-marker" }];
     if (a.kind === "sym") return ["span", { class: "om-sym" }, a.text || ""];
     if (a.kind === "shape") {
+      if (a.art) return artDom(a);
       return ["span", { class: "om-shape", style: `width:${fmt(a.w || 40)}px;height:${fmt(a.h || 20)}px;`, title: a.text || "Drawing (preserved, not editable)" }];
     }
     const cls = a.kind === "field" ? "om-field" : "om-opaque-inline";

@@ -14,6 +14,7 @@ export function setPrintPageSize(sect: SectProps) {
   styleEl.textContent = `@page { size: ${w}mm ${h}mm; margin: 0; }
 @media print {
   html, body, #app, #workspace, #pagearea { width: ${w}mm !important; min-width: 0 !important; max-width: ${w}mm !important; overflow: hidden !important; }
+  #pagearea { overflow: clip !important; }
   /* The page breaks are set already: the browser must not move a line to keep others company. */
   .om-p { orphans: 1; widows: 1; }
   #doctitle, div[data-tauri-decorum-tb], .decorum-tb-btn { display: none !important; }

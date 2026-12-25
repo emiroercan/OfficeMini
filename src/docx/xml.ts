@@ -12,6 +12,7 @@ export const NS = {
   wpg: "http://schemas.microsoft.com/office/word/2010/wordprocessingGroup",
   v: "urn:schemas-microsoft-com:vml",
   o: "urn:schemas-microsoft-com:office:office",
+  w10: "urn:schemas-microsoft-com:office:word",
   rel: "http://schemas.openxmlformats.org/package/2006/relationships",
   ct: "http://schemas.openxmlformats.org/package/2006/content-types",
   asvg: "http://schemas.microsoft.com/office/drawing/2016/SVG/main",

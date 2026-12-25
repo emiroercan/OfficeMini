@@ -371,6 +371,9 @@ function loadDeferredImages(loaded: LoadedDoc) {
     const tr = v.state.tr;
     v.state.doc.descendants((node, pos) => {
       if (node.type === schema.nodes.image && node.attrs.rId === rId && node.attrs.src !== m.url) tr.setNodeMarkup(pos, undefined, { ...node.attrs, src: m.url });
+      // Pictures inside a drawing.
+      const art = node.type === schema.nodes.opaque_inline ? node.attrs.art : null;
+      if (art?.items.some((it: any) => it.rId === rId && it.src !== m.url)) tr.setNodeMarkup(pos, undefined, { ...node.attrs, art: { ...art, items: art.items.map((it: any) => (it.rId === rId ? { ...it, src: m.url } : it)) } });
       return true;
     });
     if (tr.docChanged) { app.loading = true; v.dispatch(tr.setMeta("addToHistory", false)); app.loading = false; }
@@ -1356,10 +1359,10 @@ function buildMenubar() {
         { label: "Paragraph…", action: () => showParagraphDialog() },
         { sep: true },
         { label: "Align", submenu: [
-          { label: "Left", key: key("left"), checked: !pp.jc || pp.jc === "left", action: () => run(C.setAlign("left")) },
-          { label: "Center", key: key("center"), checked: pp.jc === "center", action: () => run(C.setAlign("center")) },
-          { label: "Right", key: key("right"), checked: pp.jc === "right", action: () => run(C.setAlign("right")) },
-          { label: "Justify", key: key("justify"), checked: pp.jc === "both", action: () => run(C.setAlign("both")) },
+          { label: "Left", key: key("left"), checked: C.currentAlign(view().state) === "left", action: () => run(C.setAlign("left")) },
+          { label: "Center", key: key("center"), checked: C.currentAlign(view().state) === "center", action: () => run(C.setAlign("center")) },
+          { label: "Right", key: key("right"), checked: C.currentAlign(view().state) === "right", action: () => run(C.setAlign("right")) },
+          { label: "Justify", key: key("justify"), checked: C.currentAlign(view().state) === "both", action: () => run(C.setAlign("both")) },
         ] },
         { label: "Line spacing", submenu: [
           { label: "Single", key: key("single"), action: () => run(C.setLineSpacing(1)) },

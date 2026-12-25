@@ -11,6 +11,7 @@
     "preview:web": "vite preview --mode web --outDir dist-web",
     "test": "vitest run",
     "test:sheets": "node scripts/e2e-sheets.mjs",
+    "test:words": "node scripts/e2e-words.mjs",
     "dev:ext": "vite --mode ext",
     "build:ext": "tsc --noEmit && vite build --mode ext",
     "pack:ext": "npm run build:ext && node scripts/pack-ext.mjs",

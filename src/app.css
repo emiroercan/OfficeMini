@@ -220,10 +220,10 @@ div[data-tauri-decorum-tb] { pointer-events: none !important; background: transp
 #workspace.continuous { background: var(--paper); }
 #pagearea { position: relative; margin: 0 auto; width: max-content; padding: var(--page-gap) 24px; zoom: var(--zoom); }
 #pages { position: absolute; left: 24px; top: var(--page-gap); pointer-events: none; }
-.page-bg { position: absolute; left: 0; background: var(--paper); box-shadow: var(--paper-shadow); pointer-events: none; }
+.page-bg { position: absolute; left: 0; isolation: isolate; background: var(--paper); box-shadow: var(--paper-shadow); pointer-events: none; }
 #workspace.continuous #pages { display: none; }
 #workspace.continuous #pagearea { padding: 24px; }
-.page-hf { position: absolute; left: 0; right: 0; overflow: hidden; color: var(--paper-text); pointer-events: auto; }
+.page-hf { position: absolute; left: 0; right: 0; color: var(--paper-text); pointer-events: auto; }
 .page-hf.header { top: 0; }
 .page-hf.footer { bottom: 0; display: flex; flex-direction: column; justify-content: flex-end; }
 .page-hf .om-p { margin-top: 0; }
@@ -273,17 +273,23 @@ div[data-tauri-decorum-tb] { pointer-events: none !important; background: transp
   max-height: calc(var(--content-h, 100000px) - 2.5em); }
 .om-opaque-block { border: 1px dashed var(--opaque-border); background: var(--opaque-bg); color: var(--opaque-fg); font: 12px var(--ui-font); padding: 4px 8px; margin: 2px 0; }
 .om-opaque-block:empty { display: none; }
-.om-img { display: inline-block; vertical-align: text-bottom; max-width: 100%; }
-.om-img.om-float-left { float: left; margin-bottom: 6px; }
-.om-img.om-float-right { float: right; margin-bottom: 6px; }
-.om-img.om-block-center { display: block; margin: 6px auto; }
-.om-img.om-behind { opacity: .9; }
-.om-anchor.om-abs { position: absolute; z-index: 2; float: none !important; margin: 0 !important; }
-.om-anchor.om-abs.om-behind { z-index: -1; opacity: 1; }
-.om-img-wrap.om-abs { display: block; }
-.om-textbox { display: inline-block; vertical-align: top; max-width: 100%; }
-.om-textbox.om-float-left { float: left; margin: 0 10px 6px 0; }
-.om-textbox.om-float-right { float: right; margin: 0 0 6px 10px; }
+/* A drawing that is shown as it is (docx/shapes.ts): lines, shapes, groups, cover pages. */
+.om-shape.om-art { position: relative; vertical-align: baseline; background: none; border: 0; max-width: none; max-height: none; }
+.om-shape.om-rule { display: inline-block; width: 100%; vertical-align: middle; }
+.om-art, .om-textbox { text-align: start; text-indent: 0; line-height: normal; white-space: normal; direction: ltr; }
+.om-img { display: inline-block; vertical-align: baseline; max-width: 100%; }
+.om-img-clip { display: block; position: relative; overflow: hidden; width: 100%; height: 100%; }
+.om-img-clip > img { display: block; width: 100%; height: 100%; }
+.om-img-crop { position: relative; }
+/* Floating: placed by the layout pass (editor/floats.ts), the text kept clear by .om-wrap. */
+.om-anchor.om-anchor, .om-shape.om-anchor { position: absolute; z-index: 2; margin: 0; max-width: none; }
+.om-anchor.om-anchor.om-behind { z-index: -1; }
+.om-anchor.om-anchor.moving { opacity: .75; z-index: 6; }
+.om-anchor .om-anchor.om-anchor { position: relative; }
+.om-wrap { pointer-events: none; }
+.om-textbox { display: inline-block; position: relative; vertical-align: text-bottom; max-width: 100%; box-sizing: border-box; cursor: move; }
+.om-textbox.om-valign { display: inline-flex; flex-direction: column; }
+.om-textbox-content { cursor: text; white-space: pre-wrap; }
 .om-textbox-content { min-height: 1em; }
 .om-pagebreak { display: block; height: 0; border-top: 1px dashed var(--guide); margin: 4px 0; position: relative; }
 .om-pagebreak-label { position: absolute; right: 0; top: -9px; font: 10px var(--ui-font); color: var(--ui-muted); background: var(--paper); padding: 0 4px; }
@@ -322,18 +328,16 @@ div[data-tauri-decorum-tb] { pointer-events: none !important; background: transp
 .show-marks .om-p::after { content: "\00B6"; color: var(--marker); font-family: var(--ui-font); }
 .show-marks .om-tab::before { content: "\2192"; color: var(--marker); position: absolute; }
 
-/* Image resize handles */
-.om-img-wrap { display: inline-block; position: relative; line-height: 0; max-width: 100%; }
-.om-img-wrap.selected img { outline: 2px solid var(--ui-accent); }
-.om-img-wrap .handle { position: absolute; width: 9px; height: 9px; background: var(--ui-popup); border: 1px solid var(--ui-accent); display: none; z-index: 5; }
-.om-img-wrap.selected .handle { display: block; }
-.om-img-wrap .handle.se { right: -5px; bottom: -5px; cursor: nwse-resize; }
-.om-img-wrap .handle.sw { left: -5px; bottom: -5px; cursor: nesw-resize; }
-.om-img-wrap .handle.ne { right: -5px; top: -5px; cursor: nesw-resize; }
-.om-img-wrap .handle.nw { left: -5px; top: -5px; cursor: nwse-resize; }
-.om-img-wrap.om-float-left { float: left; margin-right: 8px; }
-.om-img-wrap.om-float-right { float: right; margin-left: 8px; }
-.om-img-wrap.om-block-center { display: block; margin: 6px auto; width: max-content; }
+/* Resize handles of pictures and text boxes */
+.om-img-wrap { display: inline-block; position: relative; line-height: 0; vertical-align: baseline; max-width: 100%; }
+.om-img-wrap.selected, .om-textbox.selected { outline: 2px solid var(--ui-accent); }
+.om-img-wrap.om-anchor { cursor: move; }
+.om-img-wrap > .handle, .om-textbox > .handle { position: absolute; width: 9px; height: 9px; background: var(--ui-popup); border: 1px solid var(--ui-accent); display: none; z-index: 5; }
+.selected > .handle { display: block !important; }
+.handle.se { right: -5px; bottom: -5px; cursor: nwse-resize; }
+.handle.sw { left: -5px; bottom: -5px; cursor: nesw-resize; }
+.handle.ne { right: -5px; top: -5px; cursor: nesw-resize; }
+.handle.nw { left: -5px; top: -5px; cursor: nwse-resize; }
 
 /* Dark mode: transparent images get a light plate so dark strokes and logos stay visible; opaque photos are left alone. */
 html[data-theme="dark"] .om-img-wrap.om-img-alpha img { background: rgba(255,255,255,.92); box-shadow: 0 0 0 3px rgba(255,255,255,.92); border-radius: 2px; }
@@ -430,14 +434,18 @@ html[data-theme="dark"] .page-hf img { filter: brightness(.92); }
   #pagearea { padding: 0 !important; margin: 0; zoom: 1 !important; width: auto; --page-gap: 0px; }
   #pages { left: 0; top: 0; }
   .page-bg { box-shadow: none; }
+  /* The margin under the last line belongs to the sheets drawn behind the text. As padding it is kept
+     together with that line, and on a page filled to the last pixel both would go to a new sheet. */
+  #editor .ProseMirror { padding-bottom: 0 !important; min-height: calc(var(--sheets, 1) * var(--sheet-h, 0px) - 2px) !important; }
   .om-pagebreak, .om-colbreak { border: 0; }
   .om-pagebreak-label { display: none; }
   .om-opaque-block { display: none; }
-  .om-shape { visibility: hidden; }
+  .om-shape:not(.om-art) { visibility: hidden; }
   .show-marks .om-p::after, .show-marks .om-tab::before { content: none; }
   .om-find { background: transparent; }
   .ProseMirror-selectednode { outline: none; }
-  .om-img-wrap .handle { display: none !important; }
+  .handle { display: none !important; }
+  .om-img-wrap.selected, .om-textbox.selected { outline: none; }
   .om-img-wrap img { filter: none !important; background: none !important; box-shadow: none !important; }
   * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
 }

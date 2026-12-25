@@ -217,8 +217,8 @@ export function buildToolbar(container: HTMLElement, t: ToolbarCtx): ToolbarHand
       if (document.activeElement !== fontInput) fontInput.value = rp.font || ctx.docRPr.font || "";
       if (document.activeElement !== sizeInput) sizeInput.value = rp.size ? String(rp.size / 2) : "";
       const pp = C.selectionParaProps(state).eff;
-      const jc = pp.jc || "left";
-      setActive("left", jc === "left" || jc === "start"); setActive("center", jc === "center"); setActive("right", jc === "right" || jc === "end"); setActive("justify", jc === "both" || jc === "distribute");
+      const side = C.currentAlign(state);
+      setActive("left", side === "left"); setActive("center", side === "center"); setActive("right", side === "right"); setActive("justify", side === "both");
       setActive("bullets", !!pp.numId && ctx.isBulletList(pp.numId)); setActive("numbers", !!pp.numId && !ctx.isBulletList(pp.numId));
       const st = pp.pStyle && pp.pStyle !== ctx.defaultPara ? pp.pStyle : "__normal";
       if (styleSel.value !== st) { if (!Array.from(styleSel.options).some((o) => o.value === st)) styleSel.appendChild(el("option", { value: st }, ctx.style(st)?.name || st)); styleSel.value = st; }

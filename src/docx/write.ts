@@ -10,6 +10,7 @@ import { parsePPr, parseRPr, parseTcPr, parseTblPr, ParaProps, RunProps, CellPro
 import { pxToEmu, pxToTwips, fmt } from "./units";
 import { parseSectPr, enclose, LoadedDoc, SdtInfo } from "./parse";
 import { TableMap } from "prosemirror-tables";
+import { placeDrawing, sizeBox } from "./place";
 
 const PPR_ORDER = ["pStyle", "keepNext", "keepLines", "pageBreakBefore", "framePr", "widowControl", "numPr", "suppressLineNumbers", "pBdr", "shd", "tabs", "suppressAutoHyphens", "kinsoku", "wordWrap", "overflowPunct", "topLinePunct", "autoSpaceDE", "autoSpaceDN", "bidi", "adjustRightInd", "snapToGrid", "spacing", "ind", "contextualSpacing", "mirrorIndents", "suppressOverlap", "jc", "textDirection", "textAlignment", "textboxTightWrap", "outlineLvl", "divId", "cnfStyle", "rPr", "sectPr", "pPrChange"];
 const RPR_ORDER = ["rStyle", "rFonts", "b", "bCs", "i", "iCs", "caps", "smallCaps", "strike", "dstrike", "outline", "shadow", "emboss", "imprint", "noProof", "snapToGrid", "vanish", "webHidden", "color", "spacing", "w", "kern", "position", "sz", "szCs", "highlight", "u", "effect", "bdr", "shd", "fitText", "vertAlign", "rtl", "cs", "em", "lang", "eastAsianLayout", "specVanish", "oMath", "rPrChange"];
@@ -535,7 +536,7 @@ export class DocxWriter {
         const a = child.attrs;
         emit(`<w:r>${this.rPrFor(rm)}${this.textXml(a.display ? `$$${a.tex}$$` : `$${a.tex}$`)}</w:r>`);
       } else if (t === schema.nodes.opaque_inline) {
-        emit(child.attrs.kind === "sym" ? `<w:r>${this.rPrFor(rm)}${child.attrs.xml}</w:r>` : child.attrs.xml || "");
+        emit(child.attrs.kind === "sym" ? `<w:r>${this.rPrFor(rm)}${child.attrs.xml}</w:r>` : child.attrs.kind === "shape" ? this.placed(child.attrs.xml || "", child.attrs) : child.attrs.xml || "");
       }
     });
     flushLink();
@@ -589,7 +590,19 @@ export class DocxWriter {
     return id;
   }
 
-  private imageXml(node: PMNode): string {
+  /** The drawing with the place and size given to it here. */
+  private placed(xml: string, a: { [k: string]: any }): string {
+    const place = a.inlined || a.wrap && (a.wrap.edited || a.kind === "anchor" && !a.raw);
+    if (!xml || !place && !a.sized) return xml;
+    const el = this.frag.parse(xml);
+    if (place) placeDrawing(el, a.inlined ? null : a.wrap);
+    if (a.sized && a.w && a.h) sizeBox(el, a.w, a.h, !!a.style?.auto);
+    return this.frag.ser(el);
+  }
+
+  private imageXml(node: PMNode): string { return this.placed(this.plainImageXml(node), node.attrs); }
+
+  private plainImageXml(node: PMNode): string {
     const a = node.attrs;
     const cx = pxToEmu(a.w), cy = pxToEmu(a.h);
     if (a.raw) {
@@ -620,7 +633,7 @@ export class DocxWriter {
   }
 
   private textboxXml(node: PMNode): string {
-    return node.attrs.raw ? fillTextboxes(node.attrs.raw, this.writeCellBlocks(node)) : "";
+    return node.attrs.raw ? fillTextboxes(this.placed(node.attrs.raw, node.attrs), this.writeCellBlocks(node)) : "";
   }
 
   // ---- tables -------------------------------------------------------------
